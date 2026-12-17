@@ -1,19 +1,51 @@
 # RealSR-NCNN-Android
 
-[中文说明](https://github.com/tumuyan/RealSR-NCNN-Android/blob/master/README_CHS.md)  
+[中文说明](README_CHS.md)
 
-RealSR-NCNN-Android is a simple Android application that based on [Waifu2x-NCNN](https://github.com/nihui/waifu2x-ncnn-vulkan), [SRMD-NCNN](https://github.com/nihui/srmd-ncnn-vulkan), [RealCUGAN-NCNN](https://github.com/nihui/realcugan-ncnn-vulkan), [RealSR-NCNN](https://github.com/nihui/realsr-ncnn-vulkan), [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN), [Anime4KCPP](https://github.com/TianZerL/Anime4KCPP).  
-The application does not collect any private information from your device.  
-Download: Github [Release](https://github.com/tumuyan/RealSR-NCNN-Android/releases) 
+RealSR-NCNN-Android is an on-device Android image super-resolution application (evolved from [tumuyan/RealSR-NCNN-Android](https://github.com/tumuyan/RealSR-NCNN-Android)), supporting **Qualcomm Snapdragon QNN HTP NPU** & **Google Tensor NNAPI** acceleration, optimized **Vulkan FP16 async tiling**, **resident daemon inference (`-D`)**, and modern 2021–2026 mobile SR architectures.  
+All processing runs 100% locally on your device without collecting any private information.  
+Download: GitHub [Releases](https://github.com/brill594/RealSR-NCNN-Android/releases)
 
-This repository contains 3 project:  
+### Highlights (v1.13.2)
 
-1. RealSR-NCNN-Android-CLI can build programs that can be used by the console (for example, Termux) for Android. It contains 7 modules (Anime4k, MNN-SR, RealSR, RealCUGAN, SRMD, Waifu2x and Resize)   
-   - The RealSR program could use realsr models and real-esrgan models with ncnn format.  
-   - The MNN-SR program could use mnn format models.
-   - The Resize program contains classical interpolation mode `nearest` `bilinear` `bicubic` and `avir` `lancir`.
-2. RealSR-NCNN-Android-GUI can build a APK (has a GUI and easy to use). Actually it is a shell for the programs build from RealSR-NCNN-Android-CLI.
-3. Resize-CLI just a demo like the Resize-NCNN-Android-CLI, but it not need ncnn and could build by VS.
+- **Default NPU Acceleration (Snapdragon & Google Tensor only)**:
+  - **Qualcomm Snapdragon** (Hexagon v68–v81, verified on Snapdragon 8 Elite Gen 5 / SM8850): automatically uses **Qualcomm QNN HTP NPU** via bundled MNN 3.6.2 QNN backend & QAIRT 2.42 runtime.
+  - **Google Tensor** (Pixel 6–10+): automatically uses **Android NNAPI**.
+  - **Other SoCs** (MediaTek, Exynos, Kirin, etc.): NPU is automatically disabled and falls back cleanly to OpenCL / Vulkan GPU.
+  - Built-in warmup check guarantees crash-free fallback to GPU for any model/op unsupported by NPU.
+- **Vulkan Async Compute & Fine-grained Tiling**:
+  - Upgraded to **NCNN `20260113`**; merged per-tile upload/compute/download submissions to minimize GPU sync stalls and added `std::async` CPU/GPU row overlap.
+  - Adaptive 16-pixel aligned balanced tiling based on GPU architecture (Adreno 8xx/7xx/6xx, Mali), heap budget, RAM, model size, and scale (avoiding Adreno heavy-model TDR).
+  - Persistent `VkAllocator`, `PipelineCache`, ARM82 NEON output conversion, and OpenCV SIMD channel swapping.
+- **Resident Inference Engine (`-D` Daemon Mode)**:
+  - Both `realsr-ncnn` and `mnnsr-ncnn` support resident daemon mode (`-D`), integrated into the Android GUI to keep loaded models and compiled QNN/Vulkan pipelines warm across runs.
+- **Modernized Algorithm Lineup**:
+  - **Added 5 modern mobile SR algorithms (8 QNN-friendly `.mnn` models)**: `PLKSR-Rep` (2026 NTIRE Mobile SR #1), `SPAN` (2024), `APISR` (2024, x2/x4), `QuickSRNet` (2023, FP16 & symmetric INT8), and `Real-PLKSR` (2024+, x2/x4).
+  - **Retained post-2020 algorithms**: `Real-ESRGAN` (2021+), `Real-CUGAN` (2022), plus classical `Resize` & `ImageMagick`.
+  - **Removed pre-2020 legacy algorithms**: `Waifu2x` (2015), `SRMD` (2018), `Anime4K` (2019).
+
+### Benchmark on Snapdragon 8 Elite Gen 5 (16GB RAM)
+
+Input: `640×480` → `2560×1920` (x4)
+
+| Model | Engine / Backend | Inference | Resident Daemon (`-D`) End-to-End |
+|---|---|---:|---:|
+| **QuickSRNet-Large-x4 (INT8 / FP16)** | MNN-SR / **QNN HTP NPU (v81)** | **0.08s / 0.09s** (**5×+ faster than GPU**) | **0.257s** |
+| **SPAN-NomosUni-x4** | MNN-SR / **QNN HTP NPU (v81)** | **0.18s** (**2.78× faster than GPU**) | **0.452s** |
+| **APISR-RRDB-x4** | MNN-SR / **QNN HTP NPU (v81)** | **0.34s** | **0.511s** |
+| **PLKSR-Rep-x4** | MNN-SR / OpenCL GPU (auto-fallback) | `1.58s` | — |
+| **Real-ESRGANv3-anime** | RealSR / Vulkan FP16 Async | **0.36s** (baseline `0.46s`) | **0.470s** (baseline `1.241s`) |
+| **Real-ESRGAN (32MB heavy)** | RealSR / Vulkan FP16 | **13.43s** (baseline `16.28s`, **-17.5%**) | — |
+
+### Repository Structure
+
+1. `RealSR-NCNN-Android-CLI` builds command-line executables for Android (`arm64-v8a`, usable in Termux or via the GUI). It contains 4 active modules (`MNN-SR`, `RealSR`, `RealCUGAN`, `Resize`) plus shared hardware/tiling utilities (`common/hardware_utils.hpp`):
+   - `mnnsr-ncnn`: runs `.mnn` models with default smart auto backend (`-b -1`: Snapdragon QNN HTP NPU / Tensor NNAPI → OpenCL → Vulkan → CPU) and `-D` resident daemon mode.
+   - `realsr-ncnn`: runs Real-ESRGAN / RealSR NCNN models with Vulkan FP16 async batching and `-D` resident daemon mode.
+   - `realcugan-ncnn`: runs Real-CUGAN NCNN models with Vulkan FP16 optimizations.
+   - `resize-ncnn`: classical interpolation (`nearest`, `bilinear`, `bicubic`, `avir`, `lancir`).
+2. `RealSR-NCNN-Android-GUI` builds the Android APK that wraps the CLI binaries with resident daemon management and hardware-aware NPU/GPU presets.
+3. `Resize-CLI` is a standalone classical resize CLI demo.
 
 ### How to use RealSR-NCNN-Android-GUI
 
@@ -87,86 +119,31 @@ The direct download link for current version: https://github.com/tumuyan/RealSR-
 ```
 RealSR-NCNN-Android-GUI\app\src\main\assets\
 └─realsr
-    │  Anime4k
     │  colors.xml
     │  delegates.xml
     │  libc++_shared.so
+    │  libMNN.so
+    │  libMNN_Backend_QNN.so
+    │  libMNN_CL.so
+    │  libMNN_Vulkan.so
+    │  libQnnHtp.so / libQnnHtpPrepare.so / libQnnSystem.so
+    │  libQnnHtpV{68,69,73,75,79,81}{Stub,Skel}.so
     │  libncnn.so
-    │  libomp.so
     │  magick
+    │  mnnsr-ncnn
     │  realcugan-ncnn
     │  realsr-ncnn
     │  resize-ncnn
-    │  srmd-ncnn
-    │  waifu2x-ncnn
-    │  
-    ├─models-nose
-    │      up2x-no-denoise.bin
-    │      up2x-no-denoise.param
-    │      
-    ├─models-pro
-    │      up2x-conservative.bin
-    │      up2x-conservative.param
-    │      up2x-denoise3x.bin
-    │      up2x-denoise3x.param
-    │      up2x-no-denoise.bin
-    │      up2x-no-denoise.param
-    │      up3x-conservative.bin
-    │      up3x-conservative.param
-    │      up3x-denoise3x.bin
-    │      up3x-denoise3x.param
-    │      up3x-no-denoise.bin
-    │      up3x-no-denoise.param
-    │      
-    ├─models-Real-ESRGAN
-    │      x4.bin
-    │      x4.param
-    │      
-    ├─models-Real-ESRGAN-anime
-    │      x4.bin
-    │      x4.param
-    │      
-    ├─models-Real-ESRGANv2-anime
-    │      x2.bin
-    │      x2.param
-    │      x4.bin
-    │      x4.param
-    │      
-    ├─models-Real-ESRGANv3-anime
-    │      x2.bin
-    │      x2.param
-    │      x3.bin
-    │      x3.param
-    │      x4.bin
-    │      x4.param
-    │      
-    ├─models-ESRGAN-Nomos8kSC
-    │      x4.bin
-    │      x4.param
-    |
-    └─models-se
-           up2x-conservative.bin
-           up2x-conservative.param
-           up2x-denoise1x.bin
-           up2x-denoise1x.param
-           up2x-denoise2x.bin
-           up2x-denoise2x.param
-           up2x-denoise3x.bin
-           up2x-denoise3x.param
-           up2x-no-denoise.bin
-           up2x-no-denoise.param
-           up3x-conservative.bin
-           up3x-conservative.param
-           up3x-denoise3x.bin
-           up3x-denoise3x.param
-           up3x-no-denoise.bin
-           up3x-no-denoise.param
-           up4x-conservative.bin
-           up4x-conservative.param
-           up4x-denoise3x.bin
-           up4x-denoise3x.param
-           up4x-no-denoise.bin
-           up4x-no-denoise.param
+    │
+    ├─models-MNN
+    │      PLKSR-Rep-x4.mnn
+    │      SPAN-NomosUni-x4.mnn
+    │      APISR-RRDB-x2.mnn / APISR-RRDB-x4.mnn
+    │      QuickSRNet-Large-x4.mnn / QuickSRNet-Large-x4-INT8.mnn
+    │      Real-PLKSR-x2.mnn / Real-PLKSR-x4.mnn
+    │
+    ├─models-Real-ESRGAN / models-Real-ESRGAN-anime / ...
+    └─models-nose / models-pro / models-se
 ```
 
 ## Limitations
@@ -191,11 +168,13 @@ This is a very simple tool, flexible and powerful, has the following shortcoming
 
 ### original super-resolution projects
 
+- https://github.com/tumuyan/RealSR-NCNN-Android (upstream Android GUI & CLI integration)
 - https://github.com/xinntao/Real-ESRGAN
-- https://github.com/jixiaozhong/RealSR
-- https://github.com/cszn/SRMD
 - https://github.com/bilibili/ailab/tree/main/Real-CUGAN
-- https://github.com/bloc97/Anime4K
+- **PLKSR / Real-PLKSR / PLKSR-Rep** (NTIRE 2026 Mobile SR)
+- **SPAN** ([hongyuanyu/SPAN](https://github.com/hongyuanyu/SPAN))
+- **APISR** ([Kiteretsu77/APISR](https://github.com/Kiteretsu77/APISR))
+- **QuickSRNet** (Qualcomm AI Hub)
 
 ### ncnn projects and models
 

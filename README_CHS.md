@@ -1,34 +1,51 @@
 # RealSR-NCNN-Android
 
-[English](https://github.com/tumuyan/RealSR-NCNN-Android/blob/master/README.md)
+[English](README.md)
 
 超分辨率是指将低质量压缩图片恢复成高分辨率图片的过程，用更常见的讲法就是放大图片并降噪。  
-随着移动互联网的快速发展，智能设备逐渐普及到生活的每个角落。随之而来的是大量的图像数据。有的图片本身分辨率就比较低，难以看清楚细节；有的在存储和传输的过程中被反复压缩和劣化，最终不再清晰。  
-为了获得更加高质量的视觉体验，或者出于更为基本的目的看清楚图片，图像恢复/超分辨率算法应运而生。而手机作为目前我们生活中最常使用的智能设备，显然有使用这一技术的迫切需求。  
+本仓库基于 [tumuyan/RealSR-NCNN-Android](https://github.com/tumuyan/RealSR-NCNN-Android) 进行深度引擎重构与算法现代化升级，面向新一代移动端芯片提供 **默认 NPU 加速（高通骁龙 QNN HTP / Google Tensor NNAPI）**、**Vulkan FP16 异步分块**、**推理引擎常驻（`-D`）** 与 **2023–2026 现代移动端超分算法**。
 
-这个仓库正是为安卓设备构建的一个图像超分辨率的应用。具有如下特点：
-  ✅ 内置超分算法和模型多。最初使用了[RealSR-NCNN](https://github.com/nihui/realsr-ncnn-vulkan)和[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)的成果，后来又添加了[SRMD-NCNN](https://github.com/nihui/srmd-ncnn-vulkan)和[RealCUGAN-NCNN](https://github.com/nihui/realcugan-ncnn-vulkan), [Anime4KCPP](https://github.com/TianZerL/Anime4KCPP)。同时也内置了[waifu2x-ncnn](https://github.com/nihui/waifu2x-ncnn-vulkan)（但是没有内置模型和预设命令，如有需求自行下载并添加）  
-  ✅ 兼顾传统插值算法。包括常见的nearest、bilinear、bicubic算法，以及imagemagick的二十多种filter。  
-  ✅ 内置缩小算法。除使用用户指定倍率和算法的缩小方式外，resize-ncnn设计了一种自动缩小的算法de-nearest。参见[笔记](https://note.youdao.com/s/6XlIFbWt)  
-  ✅ 支持图形界面和命令行两种操作方式使用。  
-  ✅ 转换结果先预览，满意再导出，不浪费存储空间。  
-  ✅ 导出文件自动按照模型和时间命名，方便管理。  
-  ✅ 自定义优先选用的超分算法和模型。    
-  ✅ 自定义预设命令。  
-  ✅ 图片处理过程完全在本地运行，无需担心隐私泄漏、服务器排队、服务收费；处理耗时取于决选择的模型、图片大小以及设备的性能。  
+### 核心特性（v1.13.2）
+
+- ✅ **默认开启 NPU 加速（仅限高通骁龙 & Google Tensor）**：
+  - **高通骁龙**（Hexagon v68–v81，已在骁龙 8 Elite Gen 5 / SM8850 上实测）：内置 MNN 3.6.2 QNN 插件与 QAIRT 2.42 运行时，默认通过 **Qualcomm QNN HTP NPU** 加速；
+  - **Google Tensor**（Pixel 6–10+）：默认通过 **Android NNAPI** 加速；
+  - **联发科 / Exynos / 麒麟等其他 SoC**：自动关闭 NPU，无缝回退 OpenCL / Vulkan GPU；
+  - 内置 warmup 校验与回退链，遇到 NPU 暂不支持的算子自动无崩溃回退 GPU。
+- ✅ **Vulkan 异步计算与精细化 Tile 分块**：升级 NCNN `20260113`，合并每 tile 的上传/计算/回读命令缓冲，叠加 `std::async` CPU/GPU 行级重叠、16 像素对齐双轴均衡分块（规避 Adreno 重模型 TDR）、持久化 `VkAllocator`、`PipelineCache` 与 ARM82 NEON / OpenCV SIMD 优化。
+- ✅ **推理引擎常驻（`-D` Daemon 模式）**：`realsr-ncnn` 与 `mnnsr-ncnn` 均支持常驻守护模式并接入 GUI，跨图片复用已加载模型与已编译的 QNN / Vulkan 上下文，连续出图耗时最高降低 **11×**。
+- ✅ **算法全面现代化**：
+  - **移除 2020 年前旧算法**：移除 `Waifu2x`（2015）、`SRMD`（2018）、`Anime4K`（2019）；
+  - **引入 5 大现代移动端超分算法（8 个 QNN 兼容 `.mnn` 模型）**：`PLKSR-Rep`（2026 NTIRE 竞赛冠军）、`SPAN`（2024）、`APISR`（2024，x2/x4）、`QuickSRNet`（2023，含 FP16 与对称 **INT8 量化版**）、`Real-PLKSR`（2024+，x2/x4）；
+  - **保留 2021+ 主流算法**：`Real-ESRGAN`、`Real-CUGAN` 以及传统插值 `Resize` / `ImageMagick`。
+- ✅ 完全本地离线运行，支持单图预览导出、批量处理与命令行调用。
+
+### 骁龙 8 Elite Gen 5（16GB）实测数据
+
+测试输入：`640×480` → `2560×1920`（4 倍超分）
+
+| 模型 | 推理引擎 / 实际后端 | 推理耗时 | 常驻 Daemon（`-D`）端到端 |
+|---|---|---:|---:|
+| **QuickSRNet-Large-x4 (INT8 / FP16)** | MNN-SR / **QNN HTP NPU (v81)** | **0.08s / 0.09s**（比 GPU 快 **5×+**） | **0.257s** |
+| **SPAN-NomosUni-x4** | MNN-SR / **QNN HTP NPU (v81)** | **0.18s**（比 GPU 快 **2.78×**） | **0.452s** |
+| **APISR-RRDB-x4** | MNN-SR / **QNN HTP NPU (v81)** | **0.34s** | **0.511s** |
+| **PLKSR-Rep-x4** | MNN-SR / OpenCL GPU（自动回退） | `1.58s` | — |
+| **Real-ESRGANv3-anime** | RealSR / Vulkan FP16 Async | **0.36s**（原版 `0.46s`） | **0.470s**（原版 `1.241s`） |
+| **Real-ESRGAN（32MB 重模型）** | RealSR / Vulkan FP16 | **13.43s**（原版 `16.28s`，**-17.5%**） | — |
 
 ### 下载地址
 
-[Github Release](https://github.com/tumuyan/RealSR-NCNN-Android/releases)  
+[GitHub Release](https://github.com/brill594/RealSR-NCNN-Android/releases)
 
 ### 仓库结构
 
-1. RealSR-NCNN-Android-CLI 包含RealSR、MNNSR、RealCUGAN、SRMD、Waifu2x、Resize和Animk4k共7个模块，可以分别编译出对应的命令行程序，编译结果可以在安卓设备的Termux等虚拟终端中使用。其中:
-   - RealSR 可以使用ncnn格式的RealSR和Real-ESRGAN的模型。
-   - MNN-SR 可以使用 mnn 格式的模型。
-   - Resize 可以使用了`nearest/最邻近`、`bilinear/两次线性`、`bicubic/两次立方`三种经典放大（interpolation/插值）算法，以及Lanczos插值算法相似的`avir/lancir`。特别的，nearest和bilinear可以通过`-n`参数，不使用ncnn进行运算，得到点对点放大的结果;当不使用`-n`。参数时，`-s`参数可以使用小数。
-2. RealSR-NCNN-Android-GUI 可以编译出APK文件，这样用户可以在图形环境下操作。（不过他的本质就是在给上述命令行程序套壳，而不是通过JNI调用库文件）
-3. Resize-CLI 可以编译出resize命令行程序，包含`nearest/最邻近`、`bilinear/两次线性`两种算法，不需要ncnn，编译体积较大。此工程除Android使用外，也可使用VS2019编译，在PC端快速验证。
+1. `RealSR-NCNN-Android-CLI` 包含 `MNN-SR`、`RealSR`、`RealCUGAN`、`Resize` 共 4 个命令行模块及共享硬件/分块策略头文件 `common/hardware_utils.hpp`，可在安卓设备 Termux 或 GUI 中调用：
+   - `mnnsr-ncnn`：运行 `.mnn` 模型，默认 `-b -1`（骁龙 QNN HTP NPU / Tensor NNAPI → OpenCL → Vulkan → CPU），支持 `-D` 常驻模式。
+   - `realsr-ncnn`：运行 NCNN 格式 Real-ESRGAN / RealSR 模型，支持 Vulkan FP16 异步合批与 `-D` 常驻模式。
+   - `realcugan-ncnn`：运行 NCNN 格式 Real-CUGAN 模型。
+   - `resize-ncnn`：支持 `nearest`、`bilinear`、`bicubic`、`avir`、`lancir` 经典插值与自动缩小算法 `de-nearest`。
+2. `RealSR-NCNN-Android-GUI` 编译安卓图形界面 APK，封装 CLI 常驻守护进程与设备 NPU/GPU 状态识别。
+3. `Resize-CLI` 独立的经典插值命令行示例工程。
 
 ## 如何使用 RealSR-NCNN-Android-GUI
 
@@ -115,86 +132,31 @@ RealSR-NCNN-Android-GUI 在 ver 1.7.6 以上的版本可以自动加载自定义
 ```
 RealSR-NCNN-Android-GUI\app\src\main\assets\
 └─realsr
-    │  Anime4k
     │  colors.xml
     │  delegates.xml
     │  libc++_shared.so
+    │  libMNN.so
+    │  libMNN_Backend_QNN.so
+    │  libMNN_CL.so
+    │  libMNN_Vulkan.so
+    │  libQnnHtp.so / libQnnHtpPrepare.so / libQnnSystem.so
+    │  libQnnHtpV{68,69,73,75,79,81}{Stub,Skel}.so
     │  libncnn.so
-    │  libomp.so
     │  magick
+    │  mnnsr-ncnn
     │  realcugan-ncnn
     │  realsr-ncnn
     │  resize-ncnn
-    │  srmd-ncnn
-    │  waifu2x-ncnn
-    │  
-    ├─models-nose
-    │      up2x-no-denoise.bin
-    │      up2x-no-denoise.param
-    │      
-    ├─models-pro
-    │      up2x-conservative.bin
-    │      up2x-conservative.param
-    │      up2x-denoise3x.bin
-    │      up2x-denoise3x.param
-    │      up2x-no-denoise.bin
-    │      up2x-no-denoise.param
-    │      up3x-conservative.bin
-    │      up3x-conservative.param
-    │      up3x-denoise3x.bin
-    │      up3x-denoise3x.param
-    │      up3x-no-denoise.bin
-    │      up3x-no-denoise.param
-    │      
-    ├─models-Real-ESRGAN
-    │      x4.bin
-    │      x4.param
-    │      
-    ├─models-Real-ESRGAN-anime
-    │      x4.bin
-    │      x4.param
-    │      
-    ├─models-Real-ESRGANv2-anime
-    │      x2.bin
-    │      x2.param
-    │      x4.bin
-    │      x4.param
-    │      
-    ├─models-Real-ESRGANv3-anime
-    │      x2.bin
-    │      x2.param
-    │      x3.bin
-    │      x3.param
-    │      x4.bin
-    │      x4.param
-    │      
-    ├─models-ESRGAN-Nomos8kSC
-    │      x4.bin
-    │      x4.param
-    |
-    └─models-se
-           up2x-conservative.bin
-           up2x-conservative.param
-           up2x-denoise1x.bin
-           up2x-denoise1x.param
-           up2x-denoise2x.bin
-           up2x-denoise2x.param
-           up2x-denoise3x.bin
-           up2x-denoise3x.param
-           up2x-no-denoise.bin
-           up2x-no-denoise.param
-           up3x-conservative.bin
-           up3x-conservative.param
-           up3x-denoise3x.bin
-           up3x-denoise3x.param
-           up3x-no-denoise.bin
-           up3x-no-denoise.param
-           up4x-conservative.bin
-           up4x-conservative.param
-           up4x-denoise3x.bin
-           up4x-denoise3x.param
-           up4x-no-denoise.bin
-           up4x-no-denoise.param
+    │
+    ├─models-MNN
+    │      PLKSR-Rep-x4.mnn
+    │      SPAN-NomosUni-x4.mnn
+    │      APISR-RRDB-x2.mnn / APISR-RRDB-x4.mnn
+    │      QuickSRNet-Large-x4.mnn / QuickSRNet-Large-x4-INT8.mnn
+    │      Real-PLKSR-x2.mnn / Real-PLKSR-x4.mnn
+    │
+    ├─models-Real-ESRGAN / models-Real-ESRGAN-anime / ...
+    └─models-nose / models-pro / models-se
 ```
 
 ## 局限
@@ -219,11 +181,13 @@ RealSR-NCNN-Android-GUI\app\src\main\assets\
 
 ### 原始超分辨率项目
 
+- https://github.com/tumuyan/RealSR-NCNN-Android（上游 Android GUI & CLI 工程）
 - https://github.com/xinntao/Real-ESRGAN
-- https://github.com/jixiaozhong/RealSR
-- https://github.com/cszn/SRMD
 - https://github.com/bilibili/ailab/tree/main/Real-CUGAN
-- https://github.com/bloc97/Anime4K
+- **PLKSR / Real-PLKSR / PLKSR-Rep**（NTIRE 2026 Mobile SR）
+- **SPAN**（[hongyuanyu/SPAN](https://github.com/hongyuanyu/SPAN)）
+- **APISR**（[Kiteretsu77/APISR](https://github.com/Kiteretsu77/APISR)）
+- **QuickSRNet**（Qualcomm AI Hub）
 
 ### ncnn项目以及模型
 
