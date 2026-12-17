@@ -1,9 +1,9 @@
-# RealSR-NCNN-Android
+# MobileSR-NPU-Android
 
 [English](README.md)
 
 超分辨率是指将低质量压缩图片恢复成高分辨率图片的过程，用更常见的讲法就是放大图片并降噪。  
-本仓库基于 [tumuyan/RealSR-NCNN-Android](https://github.com/tumuyan/RealSR-NCNN-Android) 进行深度引擎重构与算法现代化升级，面向新一代移动端芯片提供 **默认 NPU 加速（高通骁龙 QNN HTP / Google Tensor NNAPI）**、**Vulkan FP16 异步分块**、**推理引擎常驻（`-D`）** 与 **2023–2026 现代移动端超分算法**。
+**MobileSR-NPU-Android** 基于 [tumuyan/RealSR-NCNN-Android](https://github.com/tumuyan/RealSR-NCNN-Android) 进行深度引擎重构与算法现代化升级，面向新一代移动端芯片提供 **默认 NPU 加速（高通骁龙 QNN HTP / Google Tensor NNAPI）**、**Vulkan FP16 异步分块**、**推理引擎常驻（`-D`）** 与 **2023–2026 现代移动端超分算法**。
 
 ### 核心特性（v1.13.2）
 
@@ -35,7 +35,7 @@
 
 ### 下载地址
 
-[GitHub Release](https://github.com/brill594/RealSR-NCNN-Android/releases)
+[GitHub Release](https://github.com/brill594/MobileSR-NPU-Android/releases)
 
 ### 仓库结构
 

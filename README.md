@@ -1,10 +1,10 @@
-# RealSR-NCNN-Android
+# MobileSR-NPU-Android
 
 [中文说明](README_CHS.md)
 
-RealSR-NCNN-Android is an on-device Android image super-resolution application (evolved from [tumuyan/RealSR-NCNN-Android](https://github.com/tumuyan/RealSR-NCNN-Android)), supporting **Qualcomm Snapdragon QNN HTP NPU** & **Google Tensor NNAPI** acceleration, optimized **Vulkan FP16 async tiling**, **resident daemon inference (`-D`)**, and modern 2021–2026 mobile SR architectures.  
+**MobileSR-NPU-Android** is an on-device Android image super-resolution application (evolved from [tumuyan/RealSR-NCNN-Android](https://github.com/tumuyan/RealSR-NCNN-Android)), supporting **Qualcomm Snapdragon QNN HTP NPU** & **Google Tensor NNAPI** acceleration, optimized **Vulkan FP16 async tiling**, **resident daemon inference (`-D`)**, and modern 2021–2026 mobile SR architectures.  
 All processing runs 100% locally on your device without collecting any private information.  
-Download: GitHub [Releases](https://github.com/brill594/RealSR-NCNN-Android/releases)
+Download: GitHub [Releases](https://github.com/brill594/MobileSR-NPU-Android/releases)
 
 ### Highlights (v1.13.2)
 
