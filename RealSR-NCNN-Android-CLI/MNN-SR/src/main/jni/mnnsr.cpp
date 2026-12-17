@@ -2,11 +2,23 @@
 // Created by Yazii on 2025/3/16.
 //
 #include "mnnsr.h"
+#include "hardware_utils.hpp"
 #include <thread>
+#include <mutex>
 
 #include "MNN/ErrorCode.hpp"
 #define MNN_USER_SET_DEVICE
 #include "MNN/MNNSharedContext.h"
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#include <cstdlib>
+#include <climits>
+#include <unistd.h>
+#include "MNN/MNNQnnBackend.h"
+#endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 
 #include <opencv2/opencv.hpp>
@@ -14,10 +26,58 @@
 #include <string>
 #include <cmath>
 #include <algorithm>
-#include <vector>
 #include <cstdio> // For fprintf
 
 using namespace MNN;
+
+namespace {
+
+#ifdef __ANDROID__
+bool ensure_qnn_runtime_registered(const std::string& runtime_dir) {
+    static std::once_flag once;
+    static bool registered = false;
+    std::call_once(once, [&]() {
+        // Ensure ADSP_LIBRARY_PATH includes runtime_dir so Hexagon DSP can locate libQnnHtpV*Skel.so
+        const char* cur_adsp = getenv("ADSP_LIBRARY_PATH");
+        std::string new_adsp = runtime_dir + ";/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp";
+        if (cur_adsp && cur_adsp[0] != '\0') {
+            new_adsp = runtime_dir + ";" + std::string(cur_adsp);
+        }
+        setenv("ADSP_LIBRARY_PATH", new_adsp.c_str(), 1);
+
+        std::string plugin_path = runtime_dir + "/libMNN_Backend_QNN.so";
+        void* handle = dlopen(plugin_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+        if (!handle) {
+            handle = dlopen("libMNN_Backend_QNN.so", RTLD_NOW | RTLD_GLOBAL);
+        }
+        if (!handle) {
+            fprintf(stderr, "[NPU/QNN] Plugin libMNN_Backend_QNN.so not found: %s\n", dlerror());
+            return;
+        }
+        auto reg_fn = reinterpret_cast<MNNQnnStatus (*)(void)>(dlsym(handle, "MNNRegisterQNNRuntime"));
+        if (!reg_fn) {
+            fprintf(stderr, "[NPU/QNN] Symbol MNNRegisterQNNRuntime missing: %s\n", dlerror());
+            return;
+        }
+        MNNQnnStatus st = reg_fn();
+        if (st == MNN_QNN_STATUS_SUCCESS) {
+            registered = true;
+            fprintf(stderr, "[NPU/QNN] Registered Qualcomm QNN HTP runtime plugin successfully.\n");
+        } else {
+            fprintf(stderr, "[NPU/QNN] MNNRegisterQNNRuntime returned status=%d\n", static_cast<int>(st));
+        }
+    });
+    return registered;
+}
+#endif
+
+static inline unsigned char clamp_u8(float v) {
+    if (v <= 0.0f) return 0;
+    if (v >= 255.0f) return 255;
+    return static_cast<unsigned char>(v + 0.5f);
+}
+
+} // namespace
 
 MNNSR::MNNSR(int color_type, int decensor_mode) {
     this->decensor_mode = decensor_mode;
@@ -54,126 +114,164 @@ MNNSR::MNNSR(int color_type, int decensor_mode) {
 
 MNNSR::~MNNSR() {
     if (decensor_mode > 0) {
-        dcp->~DCP();
+        delete dcp;
+        dcp = nullptr;
         return;
     }
-    MNN::Tensor::destroy(input_tensor);
-    MNN::Tensor::destroy(output_tensor);
-    interpreter->releaseSession(session);
-    interpreter->releaseModel();
-    MNN::Interpreter::destroy(interpreter);
+    release_session_resources();
 }
 
-
-#if _WIN32
-#include <codecvt>
-int MNNSR::load(const std::wstring& modelpath, bool cachemodel,const bool nchw)
-#else
-
-int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
-#endif
-{
-
-    if (decensor_mode > 0) {
-        return dcp->load(modelpath, cachemodel, nchw);
+void MNNSR::release_session_resources() {
+    if (input_tensor) {
+        MNN::Tensor::destroy(input_tensor);
+        input_tensor = nullptr;
     }
+    if (output_tensor) {
+        MNN::Tensor::destroy(output_tensor);
+        output_tensor = nullptr;
+    }
+    if (interpreter) {
+        if (session) {
+            interpreter->releaseSession(session);
+            session = nullptr;
+        }
+        interpreter->releaseModel();
+        MNN::Interpreter::destroy(interpreter);
+        interpreter = nullptr;
+    }
+    interpreter_input = nullptr;
+    interpreter_output = nullptr;
+    input_buffer = nullptr;
+    output_buffer = nullptr;
+}
+
+bool MNNSR::try_create_session(const std::string& modelpath, MNNForwardType target_backend,
+                               bool use_cache, bool nchw) {
+    release_session_resources();
 
     MNN::ScheduleConfig config;
     MNN::BackendConfig backendConfig;
     backendConfig.memory = MNN::BackendConfig::Memory_High;
     backendConfig.power = MNN::BackendConfig::Power_High;
     backendConfig.precision = MNN::BackendConfig::Precision_Low;
-//    backendConfig.precision = MNN::BackendConfig::Precision_High;
 
-    //MNNDeviceContext gpuDeviceConfig;
-    //// CUDA Backend support user set device_id
-    //if (backend_type == MNN_FORWARD_CUDA) {
-    //    gpuDeviceConfig.deviceId = 0;
-    //    backendConfig.sharedContext = &gpuDeviceConfig;
-    //}
-    //// OpenCL Backend support user set platform_size, platform_id, device_id
-    //if (backend_type == MNN_FORWARD_OPENCL) {
-    //    gpuDeviceConfig.platformSize = 1;// GPU Cards number
-    //    gpuDeviceConfig.platformId = 1;  // Execute on Which GPU Card
-    //    gpuDeviceConfig.deviceId = 0;    // Execute on Which GPU device
-    //    backendConfig.sharedContext = &gpuDeviceConfig;
-    //}
+#ifdef __ANDROID__
+    static MNNQnnDiagnosticsV1 qnnDiag{};
+    MNNQnnBackendConfigV1 qnnConfig{};
+    std::string abs_runtime_dir = runtime_dir;
+    {
+        char resolved[PATH_MAX];
+        if (realpath(runtime_dir.c_str(), resolved) != nullptr) {
+            abs_runtime_dir = resolved;
+        }
+    }
+    if (target_backend == MNN_FORWARD_QNN) {
+        if (!ensure_qnn_runtime_registered(abs_runtime_dir)) {
+            return false;
+        }
+        memset(&qnnDiag, 0, sizeof(qnnDiag));
+        qnnDiag.structSize = sizeof(MNNQnnDiagnosticsV1);
+        qnnDiag.version = MNN_QNN_CONFIG_VERSION;
+        qnnConfig.structSize = sizeof(MNNQnnBackendConfigV1);
+        qnnConfig.version = MNN_QNN_CONFIG_VERSION;
+        qnnConfig.flags = MNN_QNN_CONFIG_NONE;
+        qnnConfig.runtime = MNN_QNN_RUNTIME_HTP;
+        qnnConfig.runtimeLibraryDirectory = abs_runtime_dir.c_str();
+        qnnConfig.acceleratorResourceDirectory = abs_runtime_dir.c_str();
+        qnnConfig.diagnostics = &qnnDiag;
+        backendConfig.sharedContext = &qnnConfig;
+    }
+#endif
 
     config.backendConfig = &backendConfig;
-//    config.type = MNN_FORWARD_NN;
-//    config.type = MNN_FORWARD_VULKAN;
-//    config.type = MNN_FORWARD_OPENCL;
-//    config.type = MNN_FORWARD_AUTO;
-    config.type = backend_type;
-    //config.mode = MNN_GPU_TUNING_HEAVY | MNN_GPU_MEMORY_BUFFER;
-	if (backend_type == MNN_FORWARD_AUTO)
-		config.backupType = MNN_FORWARD_CPU;
-	else
-        config.backupType = MNN_FORWARD_AUTO;
-    int num_threads = std::thread::hardware_concurrency();
-    if (backend_type==0) {
-        if (num_threads > 1)
-            config.numThread = num_threads;
-    }else{
-        config.numThread = 128+4;
+    config.type = target_backend;
+
+    int cpu_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    if (target_backend == MNN_FORWARD_CPU) {
+        config.numThread = cpu_threads;
+        config.backupType = MNN_FORWARD_CPU;
+    } else if (target_backend == MNN_FORWARD_OPENCL) {
+        config.mode = MNN_GPU_TUNING_FAST | MNN_GPU_MEMORY_BUFFER | MNN_GPU_RECORD_BATCH;
+        config.numThread = 4;
+        config.backupType = MNN_FORWARD_CPU;
+    } else if (target_backend == MNN_FORWARD_VULKAN) {
+        config.mode = MNN_GPU_TUNING_FAST | MNN_GPU_RECORD_BATCH;
+        config.numThread = 4;
+        config.backupType = MNN_FORWARD_CPU;
+    } else if (target_backend == MNN_FORWARD_QNN || target_backend == MNN_FORWARD_NN) {
+        config.numThread = 4;
+        // Fallback any unsupported op to CPU (or OpenCL) safely
+        config.backupType = MNN_FORWARD_CPU;
+    } else {
+        config.numThread = 4;
+        config.backupType = MNN_FORWARD_CPU;
     }
 
-    fprintf(stderr, "set backend: %s, color type: %s, cpu: %d\n", get_backend_name(config.type).c_str(),
-            colorTypeToStr(color), num_threads);
+    fprintf(stderr, "try backend: %s, color type: %s, cpu_cores: %d\n",
+            get_backend_name(config.type).c_str(), colorTypeToStr(color), cpu_threads);
 
     const auto start = std::chrono::high_resolution_clock::now();
 
-#if _WIN32
-    interpreter = MNN::Interpreter::createFromFile(std::wstring_convert<std::codecvt_utf8<wchar_t>>().to_bytes(modelpath).c_str());
-#else
-    interpreter = MNN::Interpreter::createFromFile((modelpath).c_str());
-#endif
-
-
+    interpreter = MNN::Interpreter::createFromFile(modelpath.c_str());
     if (interpreter == nullptr) {
-        fprintf(stderr, "interpreter null\n");
+        fprintf(stderr, "interpreter null for %s\n", modelpath.c_str());
+        return false;
     }
 
-    this->cachemodel = cachemodel;
-    if (cachemodel) {
-
-#if _WIN32
-        std::string cachefile = std::wstring_convert<std::codecvt_utf8<wchar_t>>().to_bytes(modelpath + L".cache");
-#else
-        std::string cachefile = modelpath + ".cache";
-#endif
+    // Use backend-specific disk cache for GPU/NPU so shader/graph compilation is amortized
+    std::string cachefile;
+    bool enable_disk_cache = use_cache && (target_backend == MNN_FORWARD_OPENCL ||
+                                           target_backend == MNN_FORWARD_VULKAN);
+    if (enable_disk_cache) {
+        cachefile = modelpath + ".b" + std::to_string(static_cast<int>(target_backend)) + ".cache";
         interpreter->setCacheFile(cachefile.c_str());
     }
 
-    // 可能对某些硬件取得正确推理结果有帮助
-    //interpreter->setSessionHint(Interpreter::GEOMETRY_COMPUTE_MASK, 0);
-
     session = interpreter->createSession(config);
     if (session == nullptr) {
-        fprintf(stderr, "session null\n");
+        fprintf(stderr, "[fallback] createSession failed for backend %s\n",
+                get_backend_name(target_backend).c_str());
+        release_session_resources();
+        return false;
     }
 
-
     interpreter_input = interpreter->getSessionInput(session, nullptr);
+    if (interpreter_input == nullptr) {
+        release_session_resources();
+        return false;
+    }
     auto dims = interpreter_input->shape();
-	if (dims.size() != 4) {
-		fprintf(stderr, "model input tensor shape error, expect 4 dims, but got %zu\n", dims.size());
-		return -1;
-	}
-	else if (dims[2] > 0 && dims[3] > 0 && dims[2] == dims[3]) {
-		if (dims[2] != tilesize) {
-			fprintf(stderr, "fix tilesize %d -> %d, model input shape:[%d, %d, %d, %d]\n", tilesize, dims[2], dims[0], dims[1], dims[2], dims[3]);
-			tilesize = dims[2];
-		}
-	}
+    if (dims.size() != 4) {
+        fprintf(stderr, "model input tensor shape error, expect 4 dims, but got %zu\n", dims.size());
+        release_session_resources();
+        return false;
+    }
+    if (dims[2] > 0 && dims[3] > 0 && dims[2] == dims[3]) {
+        if (static_cast<uint>(dims[2]) != tilesize) {
+            fprintf(stderr, "fix tilesize %u -> %d, model input shape:[%d, %d, %d, %d]\n",
+                    tilesize, dims[2], dims[0], dims[1], dims[2], dims[3]);
+            tilesize = dims[2];
+        }
+    }
 
-//    fprintf(stderr, "model input tensor(b/c/h/w): %d/%d/%d/%d -> 1/%d/%d/%d\n"
-//            , input_tensor->batch(), input_tensor->channel(), input_tensor->height(), input_tensor->width()
-//            ,model_channel, tilesize, tilesize
-//            );
     interpreter->resizeTensor(interpreter_input, 1, model_channel, tilesize, tilesize);
     interpreter->resizeSession(session);
     interpreter_output = interpreter->getSessionOutput(session, nullptr);
+    if (interpreter_output == nullptr) {
+        release_session_resources();
+        return false;
+    }
+
+    // Verify that requested NPU backend actually took effect (didn't silently drop entirely to CPU)
+    MNNForwardType backendType[2] = {MNN_FORWARD_CPU, MNN_FORWARD_CPU};
+    interpreter->getSessionInfo(session, MNN::Interpreter::BACKENDS, backendType);
+    if ((target_backend == MNN_FORWARD_QNN || target_backend == MNN_FORWARD_NN) &&
+        backendType[0] != target_backend) {
+        fprintf(stderr, "[fallback] requested %s but session resolved to %s; falling back to GPU\n",
+                get_backend_name(target_backend).c_str(), get_backend_name(backendType[0]).c_str());
+        release_session_resources();
+        return false;
+    }
 
     if (nchw) {
         input_tensor = new MNN::Tensor(interpreter_input, MNN::Tensor::CAFFE);
@@ -186,81 +284,194 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
     input_buffer = input_tensor->host<float>();
     output_buffer = output_tensor->host<float>();
 
+    // For NPU backends, validate a zero-filled warmup inference to guarantee op/graph execution
+    // succeeds cleanly before committing; if QNN/NNAPI fails on an op, fall back gracefully to GPU!
+    if (target_backend == MNN_FORWARD_QNN || target_backend == MNN_FORWARD_NN) {
+        memset(input_buffer, 0, input_tensor->size());
+        interpreter_input->copyFromHostTensor(input_tensor);
+        MNN::ErrorCode err = interpreter->runSession(session);
+        if (err != MNN::NO_ERROR) {
+#ifdef __ANDROID__
+            if (target_backend == MNN_FORWARD_QNN) {
+                fprintf(stderr, "[NPU/QNN diag] stage=%d code=%d native=%lld msg=%s\n",
+                        static_cast<int>(qnnDiag.stage), qnnDiag.code,
+                        static_cast<long long>(qnnDiag.nativeCode), qnnDiag.message);
+            }
+#endif
+            fprintf(stderr, "[fallback] warmup runSession failed on %s (err=%d); falling back to GPU\n",
+                    get_backend_name(target_backend).c_str(), static_cast<int>(err));
+            release_session_resources();
+            return false;
+        }
+    }
+
     float memoryUsage = 0.0f;
     interpreter->getSessionInfo(session, MNN::Interpreter::MEMORY, &memoryUsage);
     float flops = 0.0f;
     interpreter->getSessionInfo(session, MNN::Interpreter::FLOPS, &flops);
-    MNNForwardType backendType[2];
-    interpreter->getSessionInfo(session, MNN::Interpreter::BACKENDS, backendType);
 
-    if (cachemodel)
+    if (enable_disk_cache) {
         interpreter->updateCacheFile(session);
+    }
 
-	auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-		std::chrono::high_resolution_clock::now() - start);
-	fprintf(stderr, "load model %.3f s, session memory %sB, flops %s, "
-		, static_cast<double>(duration.count()) / 1000
-		, float2str(memoryUsage, 6).c_str()
-		, float2str(flops, 6).c_str()
-	);
-
+    active_backend = backendType[0];
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::high_resolution_clock::now() - start);
+    fprintf(stderr, "load model %.3f s, session memory %sB, flops %s, ",
+            static_cast<double>(duration.count()) / 1000.0,
+            float2str(memoryUsage, 6).c_str(),
+            float2str(flops, 6).c_str());
 
     if (backendType[0] == MNN_FORWARD_CPU)
         fprintf(stderr, "backend: CPU, numThread=%d\n", config.numThread);
     else
-        fprintf(stderr, "backend: %s, %s\n", get_backend_name(backendType[0]).c_str(),
+        fprintf(stderr, "backend: %s (backup: %s)\n",
+                get_backend_name(backendType[0]).c_str(),
                 get_backend_name(backendType[1]).c_str());
 
-    return 0;
+    return true;
+}
+
+#if _WIN32
+#include <codecvt>
+int MNNSR::load(const std::wstring& modelpath_w, bool cachemodel, const bool nchw)
+#else
+int MNNSR::load(const std::string &modelpath, bool cachemodel, const bool nchw)
+#endif
+{
+    if (decensor_mode > 0) {
+#if _WIN32
+        return dcp->load(modelpath_w, cachemodel, nchw);
+#else
+        return dcp->load(modelpath, cachemodel, nchw);
+#endif
+    }
+#if _WIN32
+    std::string modelpath = std::wstring_convert<std::codecvt_utf8<wchar_t>>().to_bytes(modelpath_w);
+#endif
+
+    this->cachemodel = cachemodel;
+
+    // Build ordered backend fallback chain:
+    // - Smart Auto mode (default):
+    //   * Qualcomm Snapdragon -> QNN HTP NPU -> OpenCL GPU -> Vulkan GPU -> CPU
+    //   * Google Tensor       -> NNAPI NPU   -> OpenCL GPU -> Vulkan GPU -> CPU
+    //   * Other SoCs          -> OpenCL GPU  -> Vulkan GPU -> CPU (NO NPU!)
+    // - Explicit backend mode: try requested backend first, then fallback to OpenCL -> Vulkan -> CPU
+    std::vector<MNNForwardType> candidates;
+    if (auto_backend) {
+        auto hw = realsr_hw::detect_device_hardware();
+        fprintf(stderr, "[Device] SoC=%s (%s, platform=%s, ram=%dMB), NPU=%s\n",
+                realsr_hw::soc_vendor_name(hw.vendor),
+                hw.soc_model.empty() ? hw.hardware.c_str() : hw.soc_model.c_str(),
+                hw.board_platform.c_str(),
+                hw.total_ram_mb,
+                hw.npu_supported ? "ENABLED" : "DISABLED");
+        if (hw.npu_supported) {
+            if (hw.preferred_npu == realsr_hw::NpuBackendKind::QUALCOMM_QNN_HTP) {
+                candidates.push_back(MNN_FORWARD_QNN);
+            } else if (hw.preferred_npu == realsr_hw::NpuBackendKind::ANDROID_NNAPI) {
+                candidates.push_back(MNN_FORWARD_NN);
+            }
+        }
+        candidates.push_back(MNN_FORWARD_OPENCL);
+        candidates.push_back(MNN_FORWARD_VULKAN);
+        candidates.push_back(MNN_FORWARD_CPU);
+    } else {
+        candidates.push_back(backend_type);
+        if (backend_type != MNN_FORWARD_OPENCL && backend_type != MNN_FORWARD_CPU)
+            candidates.push_back(MNN_FORWARD_OPENCL);
+        if (backend_type != MNN_FORWARD_VULKAN && backend_type != MNN_FORWARD_CPU)
+            candidates.push_back(MNN_FORWARD_VULKAN);
+        if (backend_type != MNN_FORWARD_CPU)
+            candidates.push_back(MNN_FORWARD_CPU);
+    }
+
+    for (MNNForwardType cand : candidates) {
+        if (try_create_session(modelpath, cand, cachemodel, nchw)) {
+            return 0;
+        }
+    }
+
+    fprintf(stderr, "Failed to initialize MNN session on any backend!\n");
+    return -1;
 }
 
 
 cv::Mat MNNSR::TensorToCvMat(void) {
     interpreter_output->copyToHostTensor(output_tensor);
-    int C = output_tensor->channel();
-    int H = output_tensor->height();
-    int W = output_tensor->width();
-    float *data = output_tensor->host<float>();
+    const int C = output_tensor->channel();
+    const int H = output_tensor->height();
+    const int W = output_tensor->width();
+    const float *data = output_tensor->host<float>();
+    const int HW = H * W;
 
-    cv::Mat result;
     if (C == 1) {
-        // 灰度模式直接处理
-        cv::Mat gray = cv::Mat(H, W, CV_32FC1, data);
-        gray.convertTo(gray, CV_8UC1, 255.0);
-        cv::cvtColor(gray, result, cv::COLOR_GRAY2BGR);
-        return result;
-    } else {
-        // 处理彩色图像
-        std::vector<cv::Mat> channels;
-        for (int i = 0; i < C; i++) {
-            channels.emplace_back(H, W, CV_32FC1, data + i * H * W);
+        output_tile_buf_.create(H, W, CV_8UC3);
+        unsigned char* dst = output_tile_buf_.data;
+        for (int i = 0; i < HW; ++i) {
+            unsigned char v = clamp_u8(data[i] * 255.0f);
+            dst[i * 3 + 0] = v;
+            dst[i * 3 + 1] = v;
+            dst[i * 3 + 2] = v;
         }
-
-        // 合并通道（注意OpenCV默认是BGR顺序）
-        if (color == RGB) {
-            // 如果是RGB输入，需要交换R和B通道
-            std::swap(channels[0], channels[2]); // RGB -> BGR
-            cv::merge(channels, result);
-        } else {
-            // 先合并为RGB格式
-            cv::Mat rgb;
-            cv::merge(channels, rgb);
-            rgb.convertTo(rgb, CV_8UC3, 255.0);
-
-            // 转换为目标颜色空间
-            if (color == YCbCr) {
-                cv::cvtColor(rgb, result, cv::COLOR_BGR2YCrCb);
-            } else if (color == YUV) {
-                cv::cvtColor(rgb, result, cv::COLOR_BGR2YUV);
-            }
-            return result;
-        }
-
-        // 转换为8位
-        result.convertTo(result, CV_8UC3, 255.0);
+        return output_tile_buf_;
     }
 
-    return result;
+    // Fast single-pass planar RGB/YCbCr float [0..1] -> interleaved BGR uint8 [0..255]
+    // Eliminates per-tile vector<cv::Mat>, cv::merge, and convertTo heap allocations!
+    output_tile_buf_.create(H, W, CV_8UC3);
+    unsigned char* dst = output_tile_buf_.data;
+    const float* p0 = data;
+    const float* p1 = data + HW;
+    const float* p2 = data + 2 * HW;
+
+    if (color == RGB) {
+        // Planar RGB -> interleaved BGR
+        int i = 0;
+#if defined(__aarch64__)
+        const float32x4_t v255 = vdupq_n_f32(255.0f);
+        const float32x4_t v0 = vdupq_n_f32(0.0f);
+        const float32x4_t vhalf = vdupq_n_f32(0.5f);
+        for (; i + 8 <= HW; i += 8) {
+            float32x4_t r0 = vminq_f32(vmaxq_f32(vmlaq_f32(vhalf, vld1q_f32(p0 + i), v255), v0), v255);
+            float32x4_t g0 = vminq_f32(vmaxq_f32(vmlaq_f32(vhalf, vld1q_f32(p1 + i), v255), v0), v255);
+            float32x4_t b0 = vminq_f32(vmaxq_f32(vmlaq_f32(vhalf, vld1q_f32(p2 + i), v255), v0), v255);
+            float32x4_t r1 = vminq_f32(vmaxq_f32(vmlaq_f32(vhalf, vld1q_f32(p0 + i + 4), v255), v0), v255);
+            float32x4_t g1 = vminq_f32(vmaxq_f32(vmlaq_f32(vhalf, vld1q_f32(p1 + i + 4), v255), v0), v255);
+            float32x4_t b1 = vminq_f32(vmaxq_f32(vmlaq_f32(vhalf, vld1q_f32(p2 + i + 4), v255), v0), v255);
+
+            uint16x8_t ru = vcombine_u16(vqmovn_u32(vcvtq_u32_f32(r0)), vqmovn_u32(vcvtq_u32_f32(r1)));
+            uint16x8_t gu = vcombine_u16(vqmovn_u32(vcvtq_u32_f32(g0)), vqmovn_u32(vcvtq_u32_f32(g1)));
+            uint16x8_t bu = vcombine_u16(vqmovn_u32(vcvtq_u32_f32(b0)), vqmovn_u32(vcvtq_u32_f32(b1)));
+
+            uint8x8x3_t bgr;
+            bgr.val[0] = vqmovn_u16(bu);
+            bgr.val[1] = vqmovn_u16(gu);
+            bgr.val[2] = vqmovn_u16(ru);
+            vst3_u8(dst + i * 3, bgr);
+        }
+#endif
+        for (; i < HW; ++i) {
+            dst[i * 3 + 0] = clamp_u8(p2[i] * 255.0f);
+            dst[i * 3 + 1] = clamp_u8(p1[i] * 255.0f);
+            dst[i * 3 + 2] = clamp_u8(p0[i] * 255.0f);
+        }
+        return output_tile_buf_;
+    }
+
+    // Non-RGB color spaces (YCbCr / YUV / BGR)
+    for (int i = 0; i < HW; ++i) {
+        dst[i * 3 + 0] = clamp_u8(p0[i] * 255.0f);
+        dst[i * 3 + 1] = clamp_u8(p1[i] * 255.0f);
+        dst[i * 3 + 2] = clamp_u8(p2[i] * 255.0f);
+    }
+    if (color == YCbCr) {
+        cv::cvtColor(output_tile_buf_, output_tile_buf_, cv::COLOR_YCrCb2BGR);
+    } else if (color == YUV) {
+        cv::cvtColor(output_tile_buf_, output_tile_buf_, cv::COLOR_YUV2BGR);
+    }
+    return output_tile_buf_;
 }
 
 // In mnnsr.cpp
@@ -394,27 +605,26 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             cv::Mat inputTile = inimage(cv::Rect(in_tile_x0, in_tile_y0, in_tile_x1 - in_tile_x0,
                 in_tile_y1 - in_tile_y0));
 
-            cv::Mat paddedTile;
-            if (inputTile.cols < tilesize || inputTile.rows < tilesize) {
-                int t = (yi == 0) ? yPrepadding : 0;
-                int b = tilesize + in_tile_y0 - in_tile_y1 - t;
-                int l = (xi == 0) ? xPrepadding : 0;
-                int r = tilesize + in_tile_x0 - in_tile_x1 - l;
-                cv::copyMakeBorder(inputTile, paddedTile, t, b, l, r, cv::BORDER_CONSTANT);
-
-                pretreat_->convert(paddedTile.data, paddedTile.cols, paddedTile.rows,
-                    paddedTile.cols * paddedTile.channels(),
-                    input_tensor);
-
+            int effective_in_cols = static_cast<int>(tilesize);
+            if (inputTile.cols < static_cast<int>(tilesize) || inputTile.rows < static_cast<int>(tilesize)) {
+                int t = (yi == 0) ? static_cast<int>(yPrepadding) : 0;
+                int b = static_cast<int>(tilesize) + in_tile_y0 - in_tile_y1 - t;
+                int l = (xi == 0) ? static_cast<int>(xPrepadding) : 0;
+                int r = static_cast<int>(tilesize) + in_tile_x0 - in_tile_x1 - l;
+                cv::copyMakeBorder(inputTile, padded_tile_buf_, std::max(0, t), std::max(0, b),
+                                   std::max(0, l), std::max(0, r), cv::BORDER_REPLICATE);
+                pretreat_->convert(padded_tile_buf_.data, padded_tile_buf_.cols, padded_tile_buf_.rows,
+                    static_cast<int>(padded_tile_buf_.step), input_tensor);
+                effective_in_cols = padded_tile_buf_.cols;
             }
             else {
-                cv::copyMakeBorder(inputTile, paddedTile, 0, 0, 0, 0, cv::BORDER_CONSTANT);
-                pretreat_->convert(paddedTile.data, paddedTile.cols, paddedTile.rows,
-                    paddedTile.cols * paddedTile.channels(),
-                    input_tensor);
+                // Zero-copy direct ROI conversion using row stride (inputTile.step)
+                pretreat_->convert(inputTile.data, inputTile.cols, inputTile.rows,
+                    static_cast<int>(inputTile.step), input_tensor);
+                effective_in_cols = inputTile.cols;
             }
 
-            bool r = interpreter_input->copyFromHostTensor(input_tensor);
+            interpreter_input->copyFromHostTensor(input_tensor);
 
             interpreter->runSession(session);
             cv::Mat outputTile = TensorToCvMat();
@@ -424,10 +634,10 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                 if(scale< 1e-5){
                     fprintf(stderr, "[err] Invalid scale value: %d\n", scale);
                     return -1;
-				}
+                }
 
-                if (outputTile.cols != paddedTile.cols * scale || outputTile.rows != paddedTile.rows * scale) {
-                    float actual_model_scale = static_cast<float>(outputTile.cols) / static_cast<float>(paddedTile.cols);
+                if (outputTile.cols != effective_in_cols * scale || outputTile.rows != effective_in_cols * scale) {
+                    float actual_model_scale = static_cast<float>(outputTile.cols) / static_cast<float>(effective_in_cols);
                     if (actual_model_scale > 1e-5) { // Avoid division by zero or invalid scale
                         this->interp_scale = static_cast<float>(scale) / actual_model_scale;
                         fprintf(stderr,
@@ -494,24 +704,29 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
 
 
     if (color == Gray2YUV) {
-        // 把inimage转为YCbCr格式，放大scale倍，把通道2通道3复制给outimage的通道2通道3
-        cv::Mat yuv;
-        cv::cvtColor(inimage, yuv, cv::COLOR_BGR2YUV);
-        cv::Mat yuv2;
-        yuv2.create(inimage.rows * scale, inimage.cols * scale, CV_8UC3);
-        cv::resize(yuv, yuv2, cv::Size(inimage.cols * scale, inimage.rows * scale), 0, 0,
-            cv::INTER_CUBIC);
-        cv::cvtColor(yuv2, outimage, cv::COLOR_YUV2BGR);
+        // Keep SR Y channel from outimage and merge bicubic-upscaled U/V channels from inimage
+        cv::Mat yuv_in, yuv_up, sr_yuv;
+        cv::cvtColor(inimage, yuv_in, cv::COLOR_BGR2YUV);
+        cv::resize(yuv_in, yuv_up, cv::Size(inimage.cols * scale, inimage.rows * scale), 0, 0, cv::INTER_CUBIC);
+        cv::cvtColor(outimage, sr_yuv, cv::COLOR_BGR2YUV);
+        std::vector<cv::Mat> ch_up, ch_sr;
+        cv::split(yuv_up, ch_up);
+        cv::split(sr_yuv, ch_sr);
+        ch_up[0] = ch_sr[0];
+        cv::merge(ch_up, yuv_up);
+        cv::cvtColor(yuv_up, outimage, cv::COLOR_YUV2BGR);
     }
     else if (color == Gray2YCbCr) {
-        // 把inimage转为YCbCr格式，放大scale倍，把通道2通道3复制给outimage的通道2通道3
-        cv::Mat ycc;
-        cv::cvtColor(inimage, ycc, cv::COLOR_BGR2YCrCb);
-        cv::Mat ycc2;
-        ycc2.create(inimage.rows * scale, inimage.cols * scale, CV_8UC3);
-        cv::resize(ycc, ycc2, cv::Size(inimage.cols * scale, inimage.rows * scale), 0, 0,
-            cv::INTER_CUBIC);
-        cv::cvtColor(ycc2, outimage, cv::COLOR_YCrCb2BGR);
+        cv::Mat ycc_in, ycc_up, sr_ycc;
+        cv::cvtColor(inimage, ycc_in, cv::COLOR_BGR2YCrCb);
+        cv::resize(ycc_in, ycc_up, cv::Size(inimage.cols * scale, inimage.rows * scale), 0, 0, cv::INTER_CUBIC);
+        cv::cvtColor(outimage, sr_ycc, cv::COLOR_BGR2YCrCb);
+        std::vector<cv::Mat> ch_up, ch_sr;
+        cv::split(ycc_up, ch_up);
+        cv::split(sr_ycc, ch_sr);
+        ch_up[0] = ch_sr[0];
+        cv::merge(ch_up, ycc_up);
+        cv::cvtColor(ycc_up, outimage, cv::COLOR_YCrCb2BGR);
     }
 
 

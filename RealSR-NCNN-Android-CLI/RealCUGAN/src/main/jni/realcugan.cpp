@@ -1,6 +1,7 @@
 // realcugan implemented with ncnn library
 
 #include "realcugan.h"
+#include "hardware_utils.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -77,16 +78,25 @@ RealCUGAN::~RealCUGAN()
     {
         delete realcugan_preproc;
         delete realcugan_postproc;
+        delete realcugan_4x_postproc;
     }
 
-    bicubic_2x->destroy_pipeline(net.opt);
-    delete bicubic_2x;
+    if (bicubic_2x) {
+        bicubic_2x->destroy_pipeline(net.opt);
+        delete bicubic_2x;
+    }
+    if (bicubic_3x) {
+        bicubic_3x->destroy_pipeline(net.opt);
+        delete bicubic_3x;
+    }
+    if (bicubic_4x) {
+        bicubic_4x->destroy_pipeline(net.opt);
+        delete bicubic_4x;
+    }
 
-    bicubic_3x->destroy_pipeline(net.opt);
-    delete bicubic_3x;
-
-    bicubic_4x->destroy_pipeline(net.opt);
-    delete bicubic_4x;
+    net.clear();
+    delete pipeline_cache;
+    pipeline_cache = nullptr;
 }
 
 #if _WIN32
@@ -100,10 +110,21 @@ int RealCUGAN::load(const std::string& parampath, const std::string& modelpath)
     net.opt.use_fp16_storage = true;
     net.opt.use_fp16_arithmetic = true;
     net.opt.use_int8_storage = true;
-    net.opt.use_int8_arithmetic = false; // 如果是 int8 模型，这一项也建议为 true
-    net.opt.use_winograd_convolution = true; // 开启 Winograd 卷积优化 (通常默认开启)
-    net.opt.use_sgemm_convolution = true;    // 开启 SGEMM 卷积优化
-    if (vkdev) net.set_vulkan_device(vkdev);
+    net.opt.use_int8_arithmetic = false;
+    net.opt.use_winograd_convolution = true;
+    net.opt.use_sgemm_convolution = true;
+    net.opt.use_packing_layout = true;
+    net.opt.use_local_pool_allocator = true;
+    if (vkdev)
+    {
+        net.opt.use_subgroup_ops = true;
+        net.opt.use_shader_local_memory = true;
+        net.opt.use_cooperative_matrix = false;
+        if (!pipeline_cache)
+            pipeline_cache = new ncnn::PipelineCache(vkdev);
+        net.opt.pipeline_cache = pipeline_cache;
+        net.set_vulkan_device(vkdev);
+    }
 
 #if _WIN32
     {
@@ -283,8 +304,9 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage) const
     const int h = inimage.h;
     const int channels = inimage.elempack;
 
-    const int TILE_SIZE_X = tilesize;
-    const int TILE_SIZE_Y = tilesize;
+    int TILE_SIZE_X = tilesize;
+    int TILE_SIZE_Y = tilesize;
+    realsr_hw::compute_balanced_tile_xy(w, h, tilesize, auto_tilesize, TILE_SIZE_X, TILE_SIZE_Y);
 
     ncnn::VkAllocator* blob_vkallocator = vkdev->acquire_blob_allocator();
     ncnn::VkAllocator* staging_vkallocator = vkdev->acquire_staging_allocator();
@@ -353,16 +375,10 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage) const
 
         ncnn::VkCompute cmd(vkdev);
 
-        // upload
+        // upload (merged into first compute submission to avoid redundant GPU sync wait)
         ncnn::VkMat in_gpu;
         {
             cmd.record_clone(in, in_gpu, opt);
-
-            if (xtiles > 1)
-            {
-                cmd.submit_and_wait();
-                cmd.reset();
-            }
         }
 
         int out_tile_y0 = std::max(yi * TILE_SIZE_Y, 0);
@@ -710,22 +726,23 @@ int RealCUGAN::process(const ncnn::Mat& inimage, ncnn::Mat& outimage) const
                 }
             }
 
-            if (xtiles > 1)
+            if (xtiles > 1 && xi + 1 < xtiles)
             {
                 cmd.submit_and_wait();
                 cmd.reset();
             }
 
-            fprintf(stderr, "%.2f%%\n", (float)(yi * xtiles + xi) / (ytiles * xtiles) * 100);
+            fprintf(stderr, "%.2f%%\n", (float)(yi * xtiles + xi + 1) / (ytiles * xtiles) * 100);
         }
 
-        // download
+        // download (piggybacked onto final tile's command buffer to eliminate extra sync wait)
         {
             ncnn::Mat out;
 
             if (opt.use_fp16_storage && opt.use_int8_storage)
             {
-                out = ncnn::Mat(out_gpu.w, out_gpu.h, (unsigned char*)outimage.data + yi * scale * TILE_SIZE_Y * w * scale * channels, (size_t)channels, 1);
+                size_t offset = (size_t)out_tile_y0 * scale * w * scale * channels;
+                out = ncnn::Mat(out_gpu.w, out_gpu.h, (unsigned char*)outimage.data + offset, (size_t)channels, 1, opt.blob_allocator);
             }
 
             cmd.record_clone(out_gpu, out, opt);
@@ -773,8 +790,9 @@ int RealCUGAN::process_cpu(const ncnn::Mat& inimage, ncnn::Mat& outimage) const
     const int h = inimage.h;
     const int channels = inimage.elempack;
 
-    const int TILE_SIZE_X = tilesize;
-    const int TILE_SIZE_Y = tilesize;
+    int TILE_SIZE_X = tilesize;
+    int TILE_SIZE_Y = tilesize;
+    realsr_hw::compute_balanced_tile_xy(w, h, tilesize, auto_tilesize, TILE_SIZE_X, TILE_SIZE_Y);
 
     ncnn::Option opt = net.opt;
 
@@ -1387,8 +1405,9 @@ int RealCUGAN::process_se_stage0(const ncnn::Mat& inimage, const std::vector<std
     const int h = inimage.h;
     const int channels = inimage.elempack;
 
-    const int TILE_SIZE_X = tilesize;
-    const int TILE_SIZE_Y = tilesize;
+    int TILE_SIZE_X = tilesize;
+    int TILE_SIZE_Y = tilesize;
+    realsr_hw::compute_balanced_tile_xy(w, h, tilesize, auto_tilesize, TILE_SIZE_X, TILE_SIZE_Y);
 
     // each tile 400x400
     const int xtiles = (w + TILE_SIZE_X - 1) / TILE_SIZE_X;
@@ -1449,16 +1468,10 @@ int RealCUGAN::process_se_stage0(const ncnn::Mat& inimage, const std::vector<std
 
         ncnn::VkCompute cmd(vkdev);
 
-        // upload
+        // upload (merged into first compute submission to avoid redundant GPU sync wait)
         ncnn::VkMat in_gpu;
         {
             cmd.record_clone(in, in_gpu, opt);
-
-            if (xtiles > 1)
-            {
-                cmd.submit_and_wait();
-                cmd.reset();
-            }
         }
 
         int out_tile_y0 = std::max(yi * TILE_SIZE_Y, 0);
@@ -1674,8 +1687,9 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
     const int h = inimage.h;
     const int channels = inimage.elempack;
 
-    const int TILE_SIZE_X = tilesize;
-    const int TILE_SIZE_Y = tilesize;
+    int TILE_SIZE_X = tilesize;
+    int TILE_SIZE_Y = tilesize;
+    realsr_hw::compute_balanced_tile_xy(w, h, tilesize, auto_tilesize, TILE_SIZE_X, TILE_SIZE_Y);
 
     // each tile 400x400
     const int xtiles = (w + TILE_SIZE_X - 1) / TILE_SIZE_X;
@@ -1736,16 +1750,10 @@ int RealCUGAN::process_se_stage2(const ncnn::Mat& inimage, const std::vector<std
 
         ncnn::VkCompute cmd(vkdev);
 
-        // upload
+        // upload (merged into first compute submission to avoid redundant GPU sync wait)
         ncnn::VkMat in_gpu;
         {
             cmd.record_clone(in, in_gpu, opt);
-
-            if (xtiles > 1)
-            {
-                cmd.submit_and_wait();
-                cmd.reset();
-            }
         }
 
         int out_tile_y0 = std::max(yi * TILE_SIZE_Y, 0);
@@ -2164,8 +2172,9 @@ int RealCUGAN::process_se_sync_gap(const ncnn::Mat& inimage, const std::vector<s
     const int h = inimage.h;
     const int channels = inimage.elempack;
 
-    const int TILE_SIZE_X = tilesize;
-    const int TILE_SIZE_Y = tilesize;
+    int TILE_SIZE_X = tilesize;
+    int TILE_SIZE_Y = tilesize;
+    realsr_hw::compute_balanced_tile_xy(w, h, tilesize, auto_tilesize, TILE_SIZE_X, TILE_SIZE_Y);
 
     // each tile 400x400
     const int xtiles = (w + TILE_SIZE_X - 1) / TILE_SIZE_X;
@@ -2368,16 +2377,10 @@ int RealCUGAN::process_se_very_rough_stage0(const ncnn::Mat& inimage, const std:
 
         ncnn::VkCompute cmd(vkdev);
 
-        // upload
+        // upload (merged into first compute submission to avoid redundant GPU sync wait)
         ncnn::VkMat in_gpu;
         {
             cmd.record_clone(in, in_gpu, opt);
-
-            if (xtiles > 1)
-            {
-                cmd.submit_and_wait();
-                cmd.reset();
-            }
         }
 
         int out_tile_y0 = std::max(yi * TILE_SIZE_Y, 0);
@@ -2751,8 +2754,9 @@ int RealCUGAN::process_cpu_se_stage0(const ncnn::Mat& inimage, const std::vector
     const int h = inimage.h;
     const int channels = inimage.elempack;
 
-    const int TILE_SIZE_X = tilesize;
-    const int TILE_SIZE_Y = tilesize;
+    int TILE_SIZE_X = tilesize;
+    int TILE_SIZE_Y = tilesize;
+    realsr_hw::compute_balanced_tile_xy(w, h, tilesize, auto_tilesize, TILE_SIZE_X, TILE_SIZE_Y);
 
     ncnn::Option opt = net.opt;
 
@@ -3013,8 +3017,9 @@ int RealCUGAN::process_cpu_se_stage2(const ncnn::Mat& inimage, const std::vector
     const int h = inimage.h;
     const int channels = inimage.elempack;
 
-    const int TILE_SIZE_X = tilesize;
-    const int TILE_SIZE_Y = tilesize;
+    int TILE_SIZE_X = tilesize;
+    int TILE_SIZE_Y = tilesize;
+    realsr_hw::compute_balanced_tile_xy(w, h, tilesize, auto_tilesize, TILE_SIZE_X, TILE_SIZE_Y);
 
     ncnn::Option opt = net.opt;
 
@@ -3455,8 +3460,9 @@ int RealCUGAN::process_cpu_se_sync_gap(const ncnn::Mat& inimage, const std::vect
     const int h = inimage.h;
     const int channels = inimage.elempack;
 
-    const int TILE_SIZE_X = tilesize;
-    const int TILE_SIZE_Y = tilesize;
+    int TILE_SIZE_X = tilesize;
+    int TILE_SIZE_Y = tilesize;
+    realsr_hw::compute_balanced_tile_xy(w, h, tilesize, auto_tilesize, TILE_SIZE_X, TILE_SIZE_Y);
 
     ncnn::Option opt = net.opt;
 

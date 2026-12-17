@@ -9,6 +9,7 @@
 #include "net.h"
 #include "gpu.h"
 #include "layer.h"
+#include "pipelinecache.h"
 
 class FeatureCache;
 class RealCUGAN
@@ -61,10 +62,12 @@ public:
     int tilesize;
     int prepadding;
     int syncgap;
+    bool auto_tilesize = false;
 
 private:
     ncnn::VulkanDevice* vkdev;
     ncnn::Net net;
+    ncnn::PipelineCache* pipeline_cache = nullptr;
     ncnn::Pipeline* realcugan_preproc;
     ncnn::Pipeline* realcugan_postproc;
     ncnn::Pipeline* realcugan_4x_postproc;

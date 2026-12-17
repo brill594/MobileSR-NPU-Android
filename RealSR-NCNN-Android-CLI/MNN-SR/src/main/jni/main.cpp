@@ -116,6 +116,7 @@ static std::vector<int> parse_optarg_int_array(const char *optarg) {
 #include "mnnsr.h"
 #include "filesystem_utils.h"
 #include "image_processor.h"
+#include "hardware_utils.hpp"
 #include <opencv2/opencv.hpp>
 #include <opencv2/core/hal/interface.h>
 
@@ -142,7 +143,7 @@ static void print_usage() {
     fprintf(stderr, "  -p pattern           output name pattern for batch mode, placeholders: {name} {prog} {index} {timestamp} {datetime} {date} {time}\n");
 
 #ifdef __ANDROID__
-    fprintf(stderr, "  -b backend           forward backend type(CPU=0,AUTO=4,OPENCL=3,OPENGL=6,VULKAN=7,NN=5,USER_0=8,USER_1=9,default=3)\n");
+    fprintf(stderr, "  -b backend           forward backend (-1=Smart Auto NPU[Snapdragon QNN/Tensor NNAPI]+GPU, CPU=0, OPENCL=3, AUTO=4, NNAPI=5, VULKAN=7, QNN=16, default=-1)\n");
 #else
     fprintf(stderr, "  -b backend           forward backend type(CPU=0,CUDA=2,OPENCL=3,VULKAN=7,TensorRT=9,AUTO=4,default=3)\n");
 #endif // __ANDROID__
@@ -151,6 +152,8 @@ static void print_usage() {
             "  -c color-type        model & output color space type (RGB=1, BGR=2, YCbCr=5, YUV=6, GRAY=10, GRAY model & YCbCr output=11, GRAY model & YUV output=12, default=1)\n");
     fprintf(stderr,
             "  -d decensor-mode     remove censor mode (Not=-1, Mosaic=0, default=-1)\n");
+    fprintf(stderr,
+            "  -D                   resident daemon mode (reads 'PROCESS <in>\\t<out>' lines from stdin)\n");
 }
 
 class Task {
@@ -481,13 +484,18 @@ int main(int argc, char **argv)
 {
 
     high_resolution_clock::time_point prg_start = high_resolution_clock::now();
+#ifdef __ANDROID__
+    int backend_type = -1; // Smart Auto: NPU (QNN/NNAPI) on Snapdragon & Tensor, GPU otherwise
+#else
     int backend_type = MNN_FORWARD_OPENCL;
+#endif
     path_t inputpath;
     path_t outputpath;
     int scale = 4;
     int tilesize = 0;
     int color_type = UnSet;
     int decensor_mode = -1;
+    int daemon_mode = 0;
     path_t model = optarg_mo;
     std::vector<int> gpuid;
     int jobs_load = 1;
@@ -566,8 +574,11 @@ int main(int argc, char **argv)
     }
 #else // _WIN32
     int opt;
-    while ((opt = getopt(argc, argv, "b:i:o:s:c:d:t:m:g:j:f:vxhk:e:p:")) != -1) {
+    while ((opt = getopt(argc, argv, "b:i:o:s:c:d:t:m:g:j:f:vxhk:e:p:D")) != -1) {
         switch (opt) {
+            case 'D':
+                daemon_mode = 1;
+                break;
             case 'i':
                 inputpath = optarg;
                 break;
@@ -629,7 +640,7 @@ int main(int argc, char **argv)
 #endif // _WIN32
 
 
-    if (inputpath.empty()) {
+    if (!daemon_mode && inputpath.empty()) {
         print_usage();
 #if _DEMO_PATH
         fprintf(stderr, "demo input argument\n");
@@ -640,7 +651,7 @@ int main(int argc, char **argv)
     }
 
 
-    if (outputpath.empty()) {
+    if (!daemon_mode && outputpath.empty()) {
         print_usage();
 #if _DEMO_PATH
         fprintf(stderr, "demo output argument\n");
@@ -683,7 +694,7 @@ int main(int argc, char **argv)
 
     std::vector<path_t> input_files;
     std::vector<path_t> output_files;
-    {
+    if (!daemon_mode) {
         path_t effective_format = output_format.empty() ? suggested_format : output_format;
 
         path_t prog_name = path_t(argv[0]);
@@ -843,39 +854,147 @@ int main(int argc, char **argv)
 #endif
 
     FSEEK(mp, 0, SEEK_END);
-    long modelsize = FTELL(mp) / 1000000;
+    double modelsize_mb = static_cast<double>(FTELL(mp)) / (1024.0 * 1024.0);
     fclose(mp);
 
-    int cpu_count = 4;
+    int cpu_count = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     jobs_load = std::min(jobs_load, cpu_count);
     jobs_save = 1;
 
+    // Determine runtime directory (where libMNN_Backend_QNN.so & QNN HTP libs live)
+    std::string runtime_dir = ".";
+#ifndef _WIN32
+    if (argc > 0 && argv[0]) {
+        std::string exe_str(argv[0]);
+        size_t slash = exe_str.find_last_of('/');
+        if (slash != std::string::npos) {
+            runtime_dir = exe_str.substr(0, slash);
+        }
+    }
+#endif
+
+    auto hw_info = realsr_hw::detect_device_hardware();
+    bool will_try_npu = (backend_type == -1 && hw_info.npu_supported) ||
+                        (backend_type == MNN_FORWARD_QNN) ||
+                        (backend_type == MNN_FORWARD_NN);
+    bool is_cpu_mode = (backend_type == MNN_FORWARD_CPU);
+
     fprintf(stderr, "busy...\n");
     {
-
-        MNNSR mnnsr = MNNSR(color_type,decensor_mode);
+        MNNSR mnnsr = MNNSR(color_type, decensor_mode);
         if (tilesize == 0) {
-            tilesize = 128;
-            if (modelsize < 10)
-                tilesize = 256;
-            else if (modelsize < 16)
-                tilesize = 128;
-            else if (modelsize < 24)
-                tilesize = 96;
-            else
-                tilesize = 64;
+            tilesize = realsr_hw::select_mnn_tile_size(
+                    hw_info.total_ram_mb, hw_info.avail_ram_mb,
+                    modelsize_mb, scale, will_try_npu, is_cpu_mode);
         }
         if (tilesize < 64)
             tilesize = 64;
         mnnsr.tilesize = tilesize;
         mnnsr.prepadding = prepadding;
-        if (backend_type >= 0 && backend_type <= 14)
+        mnnsr.runtime_dir = runtime_dir;
+        if (backend_type < 0) {
+            mnnsr.auto_backend = true;
+            mnnsr.backend_type = MNN_FORWARD_AUTO;
+        } else if (backend_type >= 0 && backend_type <= 16) {
+            mnnsr.auto_backend = false;
             mnnsr.backend_type = static_cast<MNNForwardType>(backend_type);
+        }
 
-        //fprintf(stderr, "model loaded, %d MB, %s\n", modelsize, modelsize > 10 ? "cache" : "not cache");
         mnnsr.scale = scale;
-        mnnsr.load(modelfullpath, modelsize > 10);
+        fprintf(stderr, "config mnnsr: model=%.2fMB, scale=%d, tilesize=%d, ram=%dMB, req_backend=%d\n",
+                modelsize_mb, scale, tilesize, hw_info.total_ram_mb, backend_type);
+        if (mnnsr.load(modelfullpath, true) != 0) {
+            fprintf(stderr, "Failed to load MNN model!\n");
+            return -1;
+        }
 
+        if (daemon_mode) {
+#ifndef _WIN32
+            fprintf(stderr, "MNNSR daemon ready (scale=%d, tilesize=%u, backend=%s)\n",
+                    scale, mnnsr.tilesize, get_backend_name(mnnsr.active_backend).c_str());
+            fprintf(stdout, "READY\n");
+            fflush(stdout);
+            fflush(stderr);
+
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+                    line.pop_back();
+                if (line.empty()) continue;
+                if (line == "QUIT" || line == "EXIT") {
+                    fprintf(stdout, "BYE\n");
+                    fflush(stdout);
+                    break;
+                }
+                if (line == "PING") {
+                    fprintf(stdout, "PONG\n");
+                    fflush(stdout);
+                    continue;
+                }
+                if (line.rfind("PROCESS ", 0) == 0) {
+                    auto t0 = high_resolution_clock::now();
+                    std::string rest = line.substr(8);
+                    size_t tab1 = rest.find('\t');
+                    if (tab1 == std::string::npos) {
+                        fprintf(stdout, "TASK_DONE -1 invalid_args\n");
+                        fflush(stdout);
+                        continue;
+                    }
+                    std::string in_p = rest.substr(0, tab1);
+                    std::string out_p = rest.substr(tab1 + 1);
+                    size_t tab2 = out_p.find('\t');
+                    if (tab2 != std::string::npos) out_p = out_p.substr(0, tab2);
+
+                    cv::Mat image = cv::imread(in_p, cv::IMREAD_UNCHANGED);
+                    if (image.empty()) {
+                        fprintf(stderr, "decode image %s failed\n", in_p.c_str());
+                        fprintf(stdout, "TASK_DONE -1 decode_failed\n");
+                        fflush(stdout);
+                        fflush(stderr);
+                        continue;
+                    }
+
+                    cv::Mat inBGR, inAlpha;
+                    if (image.channels() == 4) {
+                        std::vector<cv::Mat> ch;
+                        cv::split(image, ch);
+                        inAlpha = ch[3];
+                        cv::cvtColor(image, inBGR, cv::COLOR_BGRA2BGR);
+                    } else if (image.channels() == 1) {
+                        cv::cvtColor(image, inBGR, cv::COLOR_GRAY2BGR);
+                    } else {
+                        inBGR = image;
+                    }
+
+                    int eff_scale = (decensor_mode == -1) ? scale : 1;
+                    cv::Mat outBGR(inBGR.rows * eff_scale, inBGR.cols * eff_scale, CV_8UC3);
+                    int proc_ret = 0;
+                    if (decensor_mode == -1) {
+                        proc_ret = mnnsr.process(inBGR, outBGR);
+                    } else {
+                        proc_ret = mnnsr.decensor(inBGR, outBGR);
+                    }
+
+                    bool ok = false;
+                    if (proc_ret == 0) {
+                        cv::Mat final_out;
+                        if (!inAlpha.empty()) {
+                            cv::Mat scaled_alpha = resize_alpha_bicubic(inAlpha, eff_scale);
+                            merge_rgb_alpha(outBGR, scaled_alpha, final_out);
+                        } else {
+                            final_out = outBGR;
+                        }
+                        ok = cv::imwrite(out_p, final_out);
+                    }
+                    double elapsed = duration_cast<duration<double>>(high_resolution_clock::now() - t0).count();
+                    fprintf(stderr, "Total use time: %.3lf\n", elapsed);
+                    fprintf(stdout, "TASK_DONE %d %.3lf\n", ok ? 0 : -1, elapsed);
+                    fflush(stdout);
+                    fflush(stderr);
+                }
+            }
+#endif
+        } else {
         // main routine
         {
             // load image
@@ -925,6 +1044,7 @@ int main(int argc, char **argv)
             save_thread->join();
             delete save_thread;
         }
+        } // end if (!daemon_mode)
     }
 
 

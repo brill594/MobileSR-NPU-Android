@@ -100,8 +100,8 @@ public class MainActivity extends AppCompatActivity {
     private ProgressLogHelper progressLogHelper;
 
     private final String[] bench_mark_commands = new String[] {
-            "./realsr-ncnn -c 46 -i img/PM5544.jpeg -o input.png  -m models-Real-ESRGAN",
-            "./realsr-ncnn -c 46 -i input.png -o output.png  -m models-Real-ESRGANv3-anime -s 4"
+            "./mnnsr-ncnn -i img/PM5544.jpeg -o input.png  -m models-MNN/PLKSR-Rep-x4.mnn -s 4",
+            "./realsr-ncnn -c 46 -i img/PM5544.jpeg -o output.png  -m models-Real-ESRGANv3-anime -s 4"
     };
     private int tileSize;
     private boolean useCPU;
@@ -371,7 +371,7 @@ public class MainActivity extends AppCompatActivity {
         prePng = mySharePerferences.getBoolean("PrePng", true);
         preFrame = mySharePerferences.getBoolean("PreFrame", true);
         useCPU = mySharePerferences.getBoolean("useCPU", false);
-        mnnBackend = mySharePerferences.getInt("mnnBackend", 3);
+        mnnBackend = mySharePerferences.getInt("mnnBackend", DeviceInfo.MNN_BACKEND_AUTO_SMART);
         autoSave = mySharePerferences.getBoolean("autoSave", false);
         showSearchView = mySharePerferences.getBoolean("showSearchView", false);
         if (showSearchView)
@@ -546,7 +546,7 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        selectCommand = mySharePerferences.getInt("selectCommand", 2);
+        selectCommand = mySharePerferences.getInt("selectCommand", 0);
 
         searchView.setOnQueryTextListener(new SearchView.OnQueryTextListener() {
             @Override
@@ -626,12 +626,12 @@ public class MainActivity extends AppCompatActivity {
                 } else {
                     final String cmd_head = command[selectCommand];
                     cmd = new StringBuffer(cmd_head);
-                    if (cmd_head.matches("./(realsr|srmd|waifu2x|realcugan|mnnsr)-ncnn.+")) {
+                    if (cmd_head.matches("./(realsr|realcugan|mnnsr)-ncnn.+")) {
                         if (tileSize > 0 && !cmd_head.contains(" -t "))
                             cmd.append(" -t ").append(tileSize);
                         if (!threadCount.isEmpty() && !cmd_head.contains(" -j "))
                             cmd.append(" -j ").append(threadCount);
-                        if (useCPU && !cmd_head.startsWith("./srmd") && !cmd_head.startsWith("./mnnsr")
+                        if (useCPU && !cmd_head.startsWith("./mnnsr")
                                 && !cmd_head.contains(" -g "))
                             cmd.append(" -g -1");
                         if (cmd_head.startsWith("./mnnsr") && !cmd_head.contains(" -b ")) {
@@ -916,12 +916,9 @@ public class MainActivity extends AppCompatActivity {
         String finalCmd = cmd;
         if (cmd.startsWith("./realsr-ncnn")
                 || cmd.startsWith("./mnnsr-ncnn")
-                || cmd.startsWith("./srmd-ncnn")
                 || cmd.startsWith("./realcugan-ncnn")
                 || cmd.startsWith("./resize-ncnn")
-                || cmd.startsWith("./waifu2x-ncnn")
-                || cmd.startsWith("./magick input")
-                || cmd.startsWith("./Anime4k")) {
+                || cmd.startsWith("./magick input")) {
             if (cmd.contains(" input.png ") && cmd.contains(" output.png")) {
                 if (inputFile.isDirectory() && !inputIsGifAnimation) {
                     export_dir = true;
@@ -929,10 +926,8 @@ public class MainActivity extends AppCompatActivity {
                     finalCmd = cmd.replace(" output.png ", " " + safeSavePath + " ");
                     String[] dirFormats = getResources().getStringArray(R.array.dir_output_format);
                     if (dirOutputFormat > 0 && dirOutputFormat < dirFormats.length) {
-                        if (!finalCmd.contains(" -f ") && finalCmd.matches("./(realsr|srmd|waifu2x|realcugan|mnnsr)-ncnn.*")) {
+                        if (!finalCmd.contains(" -f ") && finalCmd.matches("./(realsr|realcugan|mnnsr)-ncnn.*")) {
                             finalCmd += " -f " + dirFormats[dirOutputFormat];
-                        } else if (!finalCmd.contains(" -E ") && finalCmd.startsWith("./Anime4k")) {
-                            finalCmd += " -E ." + dirFormats[dirOutputFormat];
                         }
                     }
                 }
@@ -947,17 +942,11 @@ public class MainActivity extends AppCompatActivity {
                 menuProgress.setTitle(BUSY);
                 sendNotification(this, BUSY, false);
             });
-            modelName = "Real-ESRGAN-anime";
+            modelName = "PLKSR-Rep";
             if (cmd.matches(".+\\s-m(\\s+)\\S*models-.+")) {
                 modelName = cmd.replaceFirst(".+\\s-m(\\s+)\\S*models-(\\S+).*", "$2");
             }
-            if (cmd.startsWith("./Anime4k")) {
-                modelName = "Anime4k";
-                if (cmd.contains("-w"))
-                    modelName += "-ACNet";
-                if (cmd.contains("-H"))
-                    modelName += "-HDN";
-            } else if (modelName.matches("(se|nose|pro)")) {
+            if (modelName.matches("(se|nose|pro)")) {
                 modelName = "Real-CUGAN-" + modelName;
             } else if (cmd.startsWith("./realcugan-ncnn")) {
                 modelName = "Real-CUGAN";
@@ -968,9 +957,6 @@ public class MainActivity extends AppCompatActivity {
             } else if (cmd.matches(".+\\s-m(\\s+)(bicubic|bilinear|nearest|avir|de-nearest).*")) {
                 modelName = cmd.replaceFirst(".+\\s-m(\\s+)(bicubic|bilinear|nearest|lancir|avir|de-nearest).*",
                         "Classical-$2");
-            } else if (cmd.matches(".*waifu2x.+models-(cugan|cunet|upconv).*")) {
-                modelName = cmd.replaceFirst(".*waifu2x.+models-(cugan|cunet|upconv_7_photo|upconv_7_anime).*",
-                        "Waifu2x-$1");
             } else if (cmd.startsWith("./magick input")) {
                 if (cmd.contains("-filter"))
                     modelName = cmd.replaceFirst(".*-filter\\s+(\\w+).+", "Magick-$1");

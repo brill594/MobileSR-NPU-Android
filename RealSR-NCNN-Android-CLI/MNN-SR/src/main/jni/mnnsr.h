@@ -44,24 +44,35 @@ public:
     uint tilesize;
     uint prepadding;
 
-    float *input_buffer;
-    float *output_buffer;
-    MNNForwardType backend_type;
+    float *input_buffer = nullptr;
+    float *output_buffer = nullptr;
+    MNNForwardType backend_type = MNN_FORWARD_OPENCL;
+    bool auto_backend = false; // true = Smart Auto (NPU on Snapdragon/Tensor, GPU otherwise)
+    std::string runtime_dir = "."; // Directory containing libMNN_Backend_QNN.so & QNN HTP libs
+    MNNForwardType active_backend = MNN_FORWARD_CPU;
     DCP *dcp = nullptr;
 
 
 private:
-    MNN::Interpreter *interpreter;
-    MNN::Session *session;
-    MNN::Tensor *interpreter_input;
-    MNN::Tensor *interpreter_output;
-    MNN::Tensor *input_tensor;
-    MNN::Tensor *output_tensor;
+    bool try_create_session(const std::string& modelpath, MNNForwardType target_backend,
+                            bool cachemodel, bool nchw);
+    void release_session_resources();
+
+    MNN::Interpreter *interpreter = nullptr;
+    MNN::Session *session = nullptr;
+    MNN::Tensor *interpreter_input = nullptr;
+    MNN::Tensor *interpreter_output = nullptr;
+    MNN::Tensor *input_tensor = nullptr;
+    MNN::Tensor *output_tensor = nullptr;
     std::shared_ptr<MNN::CV::ImageProcess> pretreat_ = nullptr;
     const float meanVals_[3] = {0, 0, 0};
-    const float normVals_[3] = {1.0 / 255, 1.0 / 255, 1.0 / 255};
-    bool cachemodel;
-    int decensor_mode=-1;
+    const float normVals_[3] = {1.0f / 255.0f, 1.0f / 255.0f, 1.0f / 255.0f};
+    bool cachemodel = false;
+    int decensor_mode = -1;
+
+    // Reusable buffers to avoid per-tile memory allocation churn
+    cv::Mat padded_tile_buf_;
+    cv::Mat output_tile_buf_;
 
     bool scale_checked = false; // Flag to check scale only once
     float interp_scale = 1.0f;  // Interpolation factor to match target scale

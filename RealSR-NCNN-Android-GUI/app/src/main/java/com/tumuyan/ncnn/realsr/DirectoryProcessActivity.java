@@ -124,7 +124,7 @@ public class DirectoryProcessActivity extends AppCompatActivity {
         tileSize = sp.getInt("tileSize", 0);
         useCPU = sp.getBoolean("useCPU", false);
         threadCount = sp.getString("threadCount", "");
-        mnnBackend = sp.getInt("mnnBackend", 3);
+        mnnBackend = sp.getInt("mnnBackend", DeviceInfo.MNN_BACKEND_AUTO_SMART);
         notifySetting = sp.getInt("notify", 2);
         keepScreen = sp.getBoolean("keepScreen", false);
 
@@ -415,12 +415,12 @@ public class DirectoryProcessActivity extends AppCompatActivity {
         String baseCommand = commandList[modelIndex];
         StringBuilder cmdBuilder = new StringBuilder(baseCommand);
 
-        if (baseCommand.matches("./(realsr|srmd|waifu2x|realcugan|mnnsr)-ncnn.+")) {
+        if (baseCommand.matches("./(realsr|realcugan|mnnsr)-ncnn.+")) {
             if (tileSize > 0 && !baseCommand.contains(" -t "))
                 cmdBuilder.append(" -t ").append(tileSize);
             if (!threadCount.isEmpty() && !baseCommand.contains(" -j "))
                 cmdBuilder.append(" -j ").append(threadCount);
-            if (useCPU && !baseCommand.startsWith("./srmd") && !baseCommand.startsWith("./mnnsr")
+            if (useCPU && !baseCommand.startsWith("./mnnsr")
                     && !baseCommand.contains(" -g "))
                 cmdBuilder.append(" -g -1");
             if (baseCommand.startsWith("./mnnsr") && !baseCommand.contains(" -b ")) {
@@ -429,11 +429,6 @@ public class DirectoryProcessActivity extends AppCompatActivity {
             String[] dirFormats = getResources().getStringArray(R.array.dir_output_format);
             if (dirOutputFormat > 0 && dirOutputFormat < dirFormats.length && !baseCommand.contains(" -f ")) {
                 cmdBuilder.append(" -f ").append(dirFormats[dirOutputFormat]);
-            }
-        } else if (baseCommand.startsWith("./Anime4k")) {
-            String[] dirFormats = getResources().getStringArray(R.array.dir_output_format);
-            if (dirOutputFormat > 0 && dirOutputFormat < dirFormats.length && !baseCommand.contains(" -E ")) {
-                cmdBuilder.append(" -E .").append(dirFormats[dirOutputFormat]);
             }
         }
 
@@ -479,7 +474,7 @@ public class DirectoryProcessActivity extends AppCompatActivity {
                     }
 
                     String modelName = extractModelName(finalCmd);
-                    boolean isNcnn = finalCmd.matches("./(realsr|srmd|waifu2x|realcugan|mnnsr)-ncnn.*");
+                    boolean isNcnn = finalCmd.matches("./(realsr|realcugan|mnnsr)-ncnn.*");
                     String summary = progressLog.getCompletionSummary(success, modelName, isNcnn);
                     progressLog.appendLine(summary);
 
@@ -528,11 +523,6 @@ public class DirectoryProcessActivity extends AppCompatActivity {
     private String extractModelName(String cmd) {
         if (cmd.matches(".+\\s-m(\\s+)\\S*models-.+")) {
             return cmd.replaceFirst(".+\\s-m(\\s+)\\S*models-(\\S+).*", "$2");
-        } else if (cmd.startsWith("./Anime4k")) {
-            String name = "Anime4k";
-            if (cmd.contains("-w")) name += "-ACNet";
-            if (cmd.contains("-H")) name += "-HDN";
-            return name;
         } else if (cmd.startsWith("./realcugan-ncnn")) {
             return "Real-CUGAN";
         } else if (cmd.matches(".+\\s-m(\\s+)(bicubic|bilinear|nearest|avir|de-nearest).*")) {

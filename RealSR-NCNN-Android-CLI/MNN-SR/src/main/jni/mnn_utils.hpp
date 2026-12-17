@@ -33,7 +33,9 @@ static std::string get_backend_name(MNNForwardType backend_type) {
         case MNN_FORWARD_CUDA:
             return "CUDA";
         case MNN_FORWARD_NN:
-            return "NN API";
+            return "NNAPI (NPU)";
+        case MNN_FORWARD_QNN:
+            return "Qualcomm QNN (HTP NPU)";
         case MNN_FORWARD_AUTO:
             return "Auto";
         default:

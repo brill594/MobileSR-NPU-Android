@@ -36,7 +36,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
 
 else ()
-    target_link_libraries(${PROJECT_NAME} webp MNN MNN_CL MNN_Vulkan ${OpenCV_LIBS})
+    target_link_libraries(${PROJECT_NAME} webp MNN MNN_CL MNN_Vulkan ${OpenCV_LIBS} dl)
     
 endif ()
 

@@ -98,6 +98,7 @@ static std::vector<int> parse_optarg_int_array(const char* optarg)
 
 #include "filesystem_utils.h"
 #include "image_processor.h"
+#include "hardware_utils.hpp"
 #include <opencv2/opencv.hpp>
 #include <opencv2/core/hal/interface.h>
 #include "utils.hpp"
@@ -850,10 +851,13 @@ int main(int argc, char** argv)
         }
     }
 
+    std::vector<bool> auto_tilesize_flags(use_gpu_count, false);
     for (int i=0; i<use_gpu_count; i++)
     {
         if (tilesize[i] != 0)
             continue;
+
+        auto_tilesize_flags[i] = true;
 
         if (gpuid[i] == -1)
         {
@@ -863,56 +867,14 @@ int main(int argc, char** argv)
         }
 
         uint32_t heap_budget = ncnn::get_gpu_device(gpuid[i])->get_heap_budget();
+        const char* gpu_name = ncnn::get_gpu_info(gpuid[i]).device_name();
+        int concurrent_jobs = (input_files.size() > 1) ? jobs_proc_per_gpu[gpuid[i]] : 1;
 
-        if (input_files.size() > 1)
-        {
-            // multiple gpu jobs share the same heap
-            heap_budget /= jobs_proc_per_gpu[gpuid[i]];
-        }
-
-        // more fine-grained tilesize policy here
-        if (model.find(PATHSTR("models-nose")) != path_t::npos || model.find(PATHSTR("models-se")) != path_t::npos || model.find(PATHSTR("models-pro")) != path_t::npos)
-        {
-            if (scale == 2)
-            {
-                if (heap_budget > 1300)
-                    tilesize[i] = 400;
-                else if (heap_budget > 800)
-                    tilesize[i] = 300;
-                else if (heap_budget > 400)
-                    tilesize[i] = 200;
-                else if (heap_budget > 200)
-                    tilesize[i] = 100;
-                else
-                    tilesize[i] = 32;
-            }
-            if (scale == 3)
-            {
-                if (heap_budget > 3300)
-                    tilesize[i] = 400;
-                else if (heap_budget > 1900)
-                    tilesize[i] = 300;
-                else if (heap_budget > 950)
-                    tilesize[i] = 200;
-                else if (heap_budget > 320)
-                    tilesize[i] = 100;
-                else
-                    tilesize[i] = 32;
-            }
-            if (scale == 4)
-            {
-                if (heap_budget > 1690)
-                    tilesize[i] = 400;
-                else if (heap_budget > 980)
-                    tilesize[i] = 300;
-                else if (heap_budget > 530)
-                    tilesize[i] = 200;
-                else if (heap_budget > 240)
-                    tilesize[i] = 100;
-                else
-                    tilesize[i] = 32;
-            }
-        }
+        // RealCUGAN models are compact (~2.6MB); leverage fine-grained GPU-aware tile policy
+        tilesize[i] = realsr_hw::select_ncnn_tile_size(
+                heap_budget, gpu_name, 3.0, scale, concurrent_jobs, true);
+        fprintf(stderr, "config realcugan gpu[%d] (%s), scale=%d, tilesize=%d, heap_budget=%u\n",
+                gpuid[i], gpu_name ? gpu_name : "unknown", scale, tilesize[i], heap_budget);
     }
 
     {
@@ -929,6 +891,7 @@ int main(int argc, char** argv)
             realcugan[i]->noise = noise;
             realcugan[i]->scale = scale;
             realcugan[i]->tilesize = tilesize[i];
+            realcugan[i]->auto_tilesize = auto_tilesize_flags[i];
             realcugan[i]->prepadding = prepadding;
             realcugan[i]->syncgap = syncgap;
         }

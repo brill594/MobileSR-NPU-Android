@@ -109,9 +109,11 @@ static std::vector<int> parse_optarg_int_array(const char *optarg) {
 
 #include "filesystem_utils.h"
 #include "image_processor.h"
+#include "hardware_utils.hpp"
 #include <opencv2/opencv.hpp>
 #include <opencv2/core/hal/interface.h>
 #include "utils.hpp"
+#include <sys/stat.h>
 using namespace cv;
 
 static void print_usage() {
@@ -133,6 +135,7 @@ static void print_usage() {
     fprintf(stderr, "  -e format            suggested output format (auto-convert to png if alpha detected)\n");
     fprintf(stderr, "  -k skip-size         skip if output file exists and size >= threshold bytes (0=disable)\n");
     fprintf(stderr, "  -p pattern           output name pattern for batch mode, placeholders: {name} {prog} {index} {timestamp} {datetime} {date} {time}\n");
+    fprintf(stderr, "  -D                   resident daemon mode (reads 'PROCESS <in>\\t<out>' lines from stdin)\n");
 //    fprintf(stderr, "  -c check             check output image match input image\n");
 }
 
@@ -258,14 +261,19 @@ void *load(void *args) {
             int h = inBGR.rows;
             int c = inBGR.channels();
 
-            unsigned char* pixeldata = (unsigned char*)malloc(w * h * c);
-            memcpy(pixeldata, inBGR.data, w * h * c);
-
+            unsigned char* pixeldata = (unsigned char*)malloc((size_t)w * h * c);
 #ifndef _WIN32
-            for (int j = 0; j < w * h * c; j += c)
-            {
-                std::swap(pixeldata[j], pixeldata[j + 2]);
+            if (c == 3) {
+                cv::Mat rgbMat(h, w, CV_8UC3, pixeldata);
+                cv::cvtColor(inBGR, rgbMat, cv::COLOR_BGR2RGB);
+            } else if (c == 4) {
+                cv::Mat rgbaMat(h, w, CV_8UC4, pixeldata);
+                cv::cvtColor(inBGR, rgbaMat, cv::COLOR_BGRA2RGBA);
+            } else {
+                memcpy(pixeldata, inBGR.data, (size_t)w * h * c);
             }
+#else
+            memcpy(pixeldata, inBGR.data, (size_t)w * h * c);
 #endif
 
             v.inimage = ncnn::Mat(w, h, (void *) pixeldata, (size_t) c, c);
@@ -575,6 +583,7 @@ int main(int argc, char **argv)
     int jobs_save = 2;
     int verbose = 0;
     int tta_mode = 0;
+    int daemon_mode = 0;
     path_t output_format;
     path_t suggested_format;
     long long skip_size = 0;
@@ -639,8 +648,11 @@ int main(int argc, char **argv)
     }
 #else // _WIN32
     int opt;
-    while ((opt = getopt(argc, argv, "i:o:s:c:t:m:g:j:f:vxhk:e:p:")) != -1) {
+    while ((opt = getopt(argc, argv, "i:o:s:c:t:m:g:j:f:vxhk:e:p:D")) != -1) {
         switch (opt) {
+            case 'D':
+                daemon_mode = 1;
+                break;
             case 'i':
                 inputpath = optarg;
                 break;
@@ -693,7 +705,7 @@ int main(int argc, char **argv)
 #endif // _WIN32
 
 
-    if (inputpath.empty()) {
+    if (!daemon_mode && inputpath.empty()) {
         print_usage();
 #if _DEMO_PATH
         fprintf(stderr, "demo input argument\n");
@@ -704,7 +716,7 @@ int main(int argc, char **argv)
     }
 
 
-    if (outputpath.empty()) {
+    if (!daemon_mode && outputpath.empty()) {
         print_usage();
 #if _DEMO_PATH
         fprintf(stderr, "demo output argument\n");
@@ -773,7 +785,7 @@ int main(int argc, char **argv)
 
     std::vector<path_t> input_files;
     std::vector<path_t> output_files;
-    {
+    if (!daemon_mode) {
         path_t effective_format = output_format.empty() ? suggested_format : output_format;
 
         path_t prog_name = path_t(argv[0]);
@@ -882,6 +894,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "Unknow scale for the model (%s)\n", modelfullpath.c_str());
         return -1;
     }
+    fseek(mp, 0, SEEK_END);
+    double model_size_mb = (double)ftell(mp) / (1024.0 * 1024.0);
+    fclose(mp);
 
     // Construct param file path from bin file path (replace extension)
     path_t paramfullpath = modelfullpath;
@@ -952,53 +967,36 @@ int main(int argc, char **argv)
 
     if (verbose)
         fprintf(stderr, "init heap_budget, use_gpu_count=%d\n", use_gpu_count);
+    std::vector<bool> auto_tilesize_flags(use_gpu_count, false);
     for (int i = 0; i < use_gpu_count; i++) {
-
 
         if (tilesize[i] != 0)
             continue;
 
+        auto_tilesize_flags[i] = true;
+
         if (gpuid[i] == -1) {
             // cpu only
-            tilesize[i] = 200;
+            tilesize[i] = (model_size_mb <= 8.0) ? 320 : 200;
             if (verbose)
-                fprintf(stderr, "init cpu tilesize %d/%lu = %lu\n", i, tilesize.size(), tilesize[i]);
+                fprintf(stderr, "init cpu tilesize %d/%lu = %d\n", i, tilesize.size(), tilesize[i]);
             continue;
         }
 
         uint32_t heap_budget = ncnn::get_gpu_device(gpuid[i])->get_heap_budget();
-        const char* gpu_name = ncnn::get_gpu_info(i).device_name();
-        const bool is_adreno = nullptr != strstr(gpu_name, "Adreno");
+        const char* gpu_name = ncnn::get_gpu_info(gpuid[i]).device_name();
+        const bool is_lightweight = (model.find(PATHSTR("Real-ESRGANv")) != path_t::npos) ||
+                                    (model.find(PATHSTR("general-v3")) != path_t::npos) ||
+                                    (model.find(PATHSTR("SPAN")) != path_t::npos) ||
+                                    (model.find(PATHSTR("QuickSR")) != path_t::npos) ||
+                                    (model.find(PATHSTR("PLKSR")) != path_t::npos);
+        const int concurrent_jobs = (input_files.size() > 1) ? jobs_proc[i] : 1;
 
-        // more fine-grained tilesize policy here
-        if (model.find(PATHSTR("models-Real-ESRGANv")) != path_t::npos) {
-            if (heap_budget > 3300)
-                tilesize[i] = 400;
-            else if (heap_budget > 1900)
-                tilesize[i] = 200;
-            else if (heap_budget > 550)
-                tilesize[i] = 100;
-            else if (heap_budget > 200)
-                tilesize[i] = 64;
-            else
-                tilesize[i] = 32;
-        } else {
-            if (heap_budget > 2800) {
-                if(is_adreno)
-                    tilesize[i] = 160;
-                else
-                    tilesize[i] = 200;
-            }
-            else if (heap_budget > 900)
-                tilesize[i] = 100;
-            else if (heap_budget > 300)
-                tilesize[i] = 64;
-            else
-                tilesize[i] = 32;
-        }
+        tilesize[i] = realsr_hw::select_ncnn_tile_size(
+                heap_budget, gpu_name, model_size_mb, scale, concurrent_jobs, is_lightweight);
 
-        fprintf(stderr, "config gpu[%d], tilesize=%d, heap_budget=%d\n", i, tilesize[i],
-                heap_budget);
+        fprintf(stderr, "config gpu[%d] (%s), model=%.1fMB, scale=%d, tilesize=%d, heap_budget=%u\n",
+                gpuid[i], gpu_name ? gpu_name : "unknown", model_size_mb, scale, tilesize[i], heap_budget);
 
         if (verbose) {
             const ncnn::GpuInfo &info = ncnn::get_gpu_info(gpuid[i]);
@@ -1025,9 +1023,102 @@ int main(int argc, char **argv)
 
             realsr[i]->scale = scale;
             realsr[i]->tilesize = tilesize[i];
+            realsr[i]->auto_tilesize = auto_tilesize_flags[i];
+            realsr[i]->model_size_mb = model_size_mb;
             realsr[i]->prepadding = prepadding;
         }
 
+        if (daemon_mode) {
+#ifndef _WIN32
+            fprintf(stderr, "RealSR daemon ready (scale=%d, tilesize=%d)\n", scale, tilesize[0]);
+            fprintf(stdout, "READY\n");
+            fflush(stdout);
+            fflush(stderr);
+
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+                    line.pop_back();
+                if (line.empty()) continue;
+                if (line == "QUIT" || line == "EXIT") {
+                    fprintf(stdout, "BYE\n");
+                    fflush(stdout);
+                    break;
+                }
+                if (line == "PING") {
+                    fprintf(stdout, "PONG\n");
+                    fflush(stdout);
+                    continue;
+                }
+                if (line.rfind("PROCESS ", 0) == 0) {
+                    auto t0 = high_resolution_clock::now();
+                    std::string rest = line.substr(8);
+                    size_t tab1 = rest.find('\t');
+                    if (tab1 == std::string::npos) {
+                        fprintf(stdout, "TASK_DONE -1 invalid_args\n");
+                        fflush(stdout);
+                        continue;
+                    }
+                    std::string in_p = rest.substr(0, tab1);
+                    std::string out_p = rest.substr(tab1 + 1);
+                    size_t tab2 = out_p.find('\t');
+                    if (tab2 != std::string::npos) {
+                        out_p = out_p.substr(0, tab2);
+                    }
+
+                    cv::Mat inBGR, inAlpha;
+                    imread(in_p, inBGR, inAlpha);
+                    if (inBGR.empty()) {
+                        fprintf(stderr, "decode image %s failed\n", in_p.c_str());
+                        fprintf(stdout, "TASK_DONE -1 decode_failed\n");
+                        fflush(stdout);
+                        fflush(stderr);
+                        continue;
+                    }
+
+                    int w = inBGR.cols, h = inBGR.rows, c = inBGR.channels();
+                    unsigned char* pixeldata = (unsigned char*)malloc((size_t)w * h * c);
+                    if (c == 3) {
+                        cv::Mat rgbMat(h, w, CV_8UC3, pixeldata);
+                        cv::cvtColor(inBGR, rgbMat, cv::COLOR_BGR2RGB);
+                    } else if (c == 4) {
+                        cv::Mat rgbaMat(h, w, CV_8UC4, pixeldata);
+                        cv::cvtColor(inBGR, rgbaMat, cv::COLOR_BGRA2RGBA);
+                    } else {
+                        memcpy(pixeldata, inBGR.data, (size_t)w * h * c);
+                    }
+
+                    ncnn::Mat inimg(w, h, (void*)pixeldata, (size_t)c, c);
+                    ncnn::Mat outimg(w * scale, h * scale, (size_t)c, c);
+                    realsr[0]->process(inimg, outimg);
+                    free(pixeldata);
+
+                    cv::Mat out_mat;
+                    if (!inAlpha.empty()) {
+                        cv::Mat rgb_out(outimg.h, outimg.w, CV_8UC3, outimg.data);
+                        cv::cvtColor(rgb_out, rgb_out, cv::COLOR_RGB2BGR);
+                        cv::Mat scaled_alpha = resize_alpha_bicubic(inAlpha, scale);
+                        merge_rgb_alpha(rgb_out, scaled_alpha, out_mat);
+                    } else if (c == 3) {
+                        out_mat = cv::Mat(outimg.h, outimg.w, CV_8UC3, outimg.data);
+                        cv::cvtColor(out_mat, out_mat, cv::COLOR_RGB2BGR);
+                    } else if (c == 4) {
+                        out_mat = cv::Mat(outimg.h, outimg.w, CV_8UC4, outimg.data);
+                        cv::cvtColor(out_mat, out_mat, cv::COLOR_RGBA2BGRA);
+                    } else {
+                        out_mat = cv::Mat(outimg.h, outimg.w, CV_8UC1, outimg.data);
+                    }
+
+                    bool ok = imwrite(out_p.c_str(), out_mat);
+                    double elapsed = duration_cast<duration<double>>(high_resolution_clock::now() - t0).count();
+                    fprintf(stderr, "Total use time: %.3lf\n", elapsed);
+                    fprintf(stdout, "TASK_DONE %d %.3lf\n", ok ? 0 : -1, elapsed);
+                    fflush(stdout);
+                    fflush(stderr);
+                }
+            }
+#endif
+        } else {
         // main routine
         {
             // load image
@@ -1099,6 +1190,7 @@ int main(int argc, char **argv)
                 delete save_threads[i];
             }
         }
+        } // end if (!daemon_mode)
 
         for (int i = 0; i < use_gpu_count; i++) {
             delete realsr[i];

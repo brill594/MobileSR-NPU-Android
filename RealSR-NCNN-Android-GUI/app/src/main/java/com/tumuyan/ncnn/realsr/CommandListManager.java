@@ -23,32 +23,36 @@ import java.util.Set;
 public class CommandListManager {
 
     public static final String PROGRAM_REALSR = "realsr";
-    public static final String PROGRAM_SRMD = "srmd";
-    public static final String PROGRAM_WAIFU2X = "waifu2x";
     public static final String PROGRAM_REALCUGAN = "realcugan";
     public static final String PROGRAM_MNNSR = "mnnsr";
     public static final String PROGRAM_RESIZE = "resize";
     public static final String PROGRAM_MAGICK = "magick";
-    public static final String PROGRAM_ANIME4K = "anime4k";
 
     public static final String[] ALL_PROGRAMS = {
-            PROGRAM_REALSR, PROGRAM_SRMD, PROGRAM_WAIFU2X, PROGRAM_REALCUGAN,
-            PROGRAM_MNNSR, PROGRAM_RESIZE, PROGRAM_MAGICK, PROGRAM_ANIME4K
+            PROGRAM_REALSR, PROGRAM_REALCUGAN,
+            PROGRAM_MNNSR, PROGRAM_RESIZE, PROGRAM_MAGICK
     };
 
     public static final String[] COMMAND_0 = new String[] {
+            // 2023-2026 Modern Mobile SR Algorithms (default NPU on Snapdragon QNN / Tensor NNAPI)
+            "./mnnsr-ncnn -i input.png -o output.png  -m models-MNN/PLKSR-Rep-x4.mnn -s 4",
+            "./mnnsr-ncnn -i input.png -o output.png  -m models-MNN/SPAN-NomosUni-x4.mnn -s 4",
+            "./mnnsr-ncnn -i input.png -o output.png  -m models-MNN/APISR-RRDB-x2.mnn -s 2",
+            "./mnnsr-ncnn -i input.png -o output.png  -m models-MNN/APISR-RRDB-x4.mnn -s 4",
+            "./mnnsr-ncnn -i input.png -o output.png  -m models-MNN/QuickSRNet-Large-x4.mnn -s 4",
+            "./mnnsr-ncnn -i input.png -o output.png  -m models-MNN/QuickSRNet-Large-x4-INT8.mnn -s 4",
+            "./mnnsr-ncnn -i input.png -o output.png  -m models-MNN/Real-PLKSR-x2.mnn -s 2",
+            "./mnnsr-ncnn -i input.png -o output.png  -m models-MNN/Real-PLKSR-x4.mnn -s 4",
+            // Post-2020 Real-ESRGAN (2021-2023) & Real-CUGAN (2022)
             "./realsr-ncnn -i input.png -o output.png  -m models-Real-ESRGAN-anime",
             "./realsr-ncnn -i input.png -o output.png  -m models-Real-ESRGAN",
-            "./realsr-ncnn -i input.png -o output.png  -m models-Real-ESRGANv3-general -s 4",
+            "./realsr-ncnn -i input.png -o output.png  -m models-RealeSR-general-v3 -s 4",
             "./realsr-ncnn -i input.png -o output.png  -m models-Real-ESRGANv3-anime -s 2",
             "./realsr-ncnn -i input.png -o output.png  -m models-Real-ESRGANv3-anime -s 3",
             "./realsr-ncnn -i input.png -o output.png  -m models-Real-ESRGANv3-anime -s 4",
             "./realsr-ncnn -i input.png -o output.png  -m models-Real-ESRGANv2-anime -s 2",
             "./realsr-ncnn -i input.png -o output.png  -m models-Real-ESRGANv2-anime -s 4",
-            "./mnnsr-ncnn -i input.png -o output.png  -m models-MNN/ESRGAN-MoeSR-jp_Illustration-x4.mnn -s 4",
-            "./mnnsr-ncnn -i input.png -o output.png  -m models-MNN/ESRGAN-MoeSR-jp_Illustration-x4.mnn -d 0 -s 4",
             "./realsr-ncnn -i input.png -o output.png  -m models-ESRGAN-Nomos8kSC -s 4",
-            "./mnnsr-ncnn -i input.png -o output.png  -m models-MNN/ESRGAN-Nomos8kSC-x4.mnn -s 4",
             "./realsr-ncnn -i input.png -o output.png  -m models-Real-ESRGAN-SourceBook -s 2",
             "./realcugan-ncnn -i input.png -o output.png  -m models-nose -s 2  -n 0",
             "./realcugan-ncnn -i input.png -o output.png  -m models-se -s 2  -n -1",
@@ -65,16 +69,6 @@ public class CommandListManager {
             "./realcugan-ncnn -i input.png -o output.png  -m models-pro -s 3  -n -1",
             "./realcugan-ncnn -i input.png -o output.png  -m models-pro -s 3  -n 0",
             "./realcugan-ncnn -i input.png -o output.png  -m models-pro -s 3  -n 3",
-            "./Anime4k -i input.png -o output.png -z 2 -A",
-            "./Anime4k -i input.png -o output.png -z 2 -A -a -e 48",
-            "./Anime4k -i input.png -o output.png -z 2 -A -b -r 48",
-            "./Anime4k -i input.png -o output.png -z 2 -A -w",
-            "./Anime4k -i input.png -o output.png -z 2 -A -w -H",
-            "./Anime4k -i input.png -o output.png -z 4 -A ",
-            "./Anime4k -i input.png -o output.png -z 4 -A -a -e 40",
-            "./Anime4k -i input.png -o output.png -z 4 -A -b -r 40",
-            "./Anime4k -i input.png -o output.png -z 4 -A -w",
-            "./Anime4k -i input.png -o output.png -z 4 -A -w -H",
     };
 
     /** 所有命令（COMMAND_0 + 动态生成的命令） */
@@ -129,19 +123,16 @@ public class CommandListManager {
 
     /**
      * 判断命令是否支持目录批量处理模式。
-     * 支持：realsr-ncnn, srmd-ncnn, waifu2x-ncnn, realcugan-ncnn, mnnsr-ncnn, resize-ncnn, Anime4k
+     * 支持：realsr-ncnn, realcugan-ncnn, mnnsr-ncnn, resize-ncnn
      * 不支持：magick（只能处理单文件）
      */
     public static boolean supportsDirectoryMode(String command) {
         if (command == null || command.isEmpty()) return false;
         String cmd = command.trim().toLowerCase();
         return cmd.startsWith("./realsr-ncnn") ||
-               cmd.startsWith("./srmd-ncnn") ||
-               cmd.startsWith("./waifu2x-ncnn") ||
                cmd.startsWith("./realcugan-ncnn") ||
                cmd.startsWith("./mnnsr-ncnn") ||
-               cmd.startsWith("./resize-ncnn") ||
-               cmd.startsWith("./anime4k");
+               cmd.startsWith("./resize-ncnn");
     }
 
     /**
@@ -370,19 +361,7 @@ public class CommandListManager {
                         String command = "./realsr-ncnn -i input.png -o output.png  -m " + folder.getAbsolutePath()
                                 + " -s ";
 
-                        if (name.matches("models-(cugan|cunet|upconv).*")) {
-                            model = name.replace("models-", "Waifu2x-");
-                            scaleMatcher = ".*scale(\\d+).*";
-                            command = "./waifu2x-ncnn -i input.png -o output.png  -m " + folder.getAbsolutePath()
-                                    + " -s ";
-                            noiseMatcher = "noise(\\d+).*";
-                        } else if (name.matches("models-srmd.*")) {
-                            if (name.equals("models-srmd"))
-                                model = "SRMD";
-                            else
-                                model = name.replace("models-srmd", "SRMD-");
-                            command = "./srmd-ncnn -i input.png -o output.png  -m " + folder.getAbsolutePath() + " -s ";
-                        } else if (name.startsWith("models-DF2K")) {
+                        if (name.startsWith("models-DF2K")) {
                             model = name.replace("models-", "RealSR-");
                         } else if (name.startsWith("models-mnn")) {
                         }
@@ -489,13 +468,10 @@ public class CommandListManager {
         if (command == null || command.isEmpty()) return "";
         String cmd = command.trim().toLowerCase();
         if (cmd.startsWith("./realsr-ncnn")) return PROGRAM_REALSR;
-        if (cmd.startsWith("./srmd-ncnn")) return PROGRAM_SRMD;
-        if (cmd.startsWith("./waifu2x-ncnn")) return PROGRAM_WAIFU2X;
         if (cmd.startsWith("./realcugan-ncnn")) return PROGRAM_REALCUGAN;
         if (cmd.startsWith("./mnnsr-ncnn")) return PROGRAM_MNNSR;
         if (cmd.startsWith("./resize-ncnn")) return PROGRAM_RESIZE;
         if (cmd.startsWith("./magick ")) return PROGRAM_MAGICK;
-        if (cmd.startsWith("./anime4k") || cmd.startsWith("anime4k")) return PROGRAM_ANIME4K;
         return "";
     }
 

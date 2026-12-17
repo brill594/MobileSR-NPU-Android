@@ -44,8 +44,8 @@ public class SettingActivity extends AppCompatActivity {
     Spinner spinnerFormat, spinnerName, spinnerName2, spinnerName3, spinnerOrientation, spinnerNotify, spinnerDirFormat;
     Spinner spinner;
 
-    android.widget.CheckBox checkHideRealsr, checkHideSrmd, checkHideWaifu2x, checkHideRealcugan,
-            checkHideMnnsr, checkHideResize, checkHideMagick, checkHideAnime4k;
+    android.widget.CheckBox checkHideRealsr, checkHideRealcugan,
+            checkHideMnnsr, checkHideResize, checkHideMagick;
     private final String galleryPath = Environment.getExternalStorageDirectory()
             + File.separator + Environment.DIRECTORY_DCIM
             + File.separator + "RealSR";
@@ -82,13 +82,13 @@ public class SettingActivity extends AppCompatActivity {
         int name2 = mySharePerferences.getInt("name2", 0);
         int orientation = mySharePerferences.getInt("ORIENTATION", 0);
         int notify = mySharePerferences.getInt("notify", 0);
-        int mnnBackend = mySharePerferences.getInt("mnnBackend", 3);
+        int mnnBackend = mySharePerferences.getInt("mnnBackend", DeviceInfo.MNN_BACKEND_AUTO_SMART);
 
         editTile = findViewById(R.id.editTile);
         editTile.setText(String.format("%d", tileSize));
         editExtraCommand = findViewById(R.id.editExtraCommand);
         editExtraCommand.setText(extraCommand);
-        editExtraCommand.setHint("./waifu2x-ncnn -i input.png -o output.png -m " + galleryPath + "cunet");
+        editExtraCommand.setHint("./mnnsr-ncnn -i input.png -o output.png -m models-MNN/PLKSR-Rep-x4.mnn -s 4");
         editDefaultCommand = findViewById(R.id.editDefaultCommand);
         editDefaultCommand.setText(defaultCommand);
         editClassicalFilters = findViewById(R.id.editClassicalFilters);
@@ -124,23 +124,17 @@ public class SettingActivity extends AppCompatActivity {
         toggleCustomLabel.setChecked(useCustomLabel);
 
         checkHideRealsr = findViewById(R.id.check_hide_realsr);
-        checkHideSrmd = findViewById(R.id.check_hide_srmd);
-        checkHideWaifu2x = findViewById(R.id.check_hide_waifu2x);
         checkHideRealcugan = findViewById(R.id.check_hide_realcugan);
         checkHideMnnsr = findViewById(R.id.check_hide_mnnsr);
         checkHideResize = findViewById(R.id.check_hide_resize);
         checkHideMagick = findViewById(R.id.check_hide_magick);
-        checkHideAnime4k = findViewById(R.id.check_hide_anime4k);
 
         Set<String> hiddenPrograms = mySharePerferences.getStringSet("hiddenPrograms", new HashSet<>());
         checkHideRealsr.setChecked(hiddenPrograms.contains(CommandListManager.PROGRAM_REALSR));
-        checkHideSrmd.setChecked(hiddenPrograms.contains(CommandListManager.PROGRAM_SRMD));
-        checkHideWaifu2x.setChecked(hiddenPrograms.contains(CommandListManager.PROGRAM_WAIFU2X));
         checkHideRealcugan.setChecked(hiddenPrograms.contains(CommandListManager.PROGRAM_REALCUGAN));
         checkHideMnnsr.setChecked(hiddenPrograms.contains(CommandListManager.PROGRAM_MNNSR));
         checkHideResize.setChecked(hiddenPrograms.contains(CommandListManager.PROGRAM_RESIZE));
         checkHideMagick.setChecked(hiddenPrograms.contains(CommandListManager.PROGRAM_MAGICK));
-        checkHideAnime4k.setChecked(hiddenPrograms.contains(CommandListManager.PROGRAM_ANIME4K));
 
         spinnerFormat = findViewById(R.id.spinner_format);
         spinnerFormat.setSelection(format);
@@ -170,6 +164,7 @@ public class SettingActivity extends AppCompatActivity {
         spinner = findViewById(R.id.spinner);
         spinner.setAdapter(new ArrayAdapter<>(this,
                 android.R.layout.simple_spinner_item, displayLabels));
+        if (selectCommand >= displayLabels.length) selectCommand = 0;
         spinner.setSelection(selectCommand);
         spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
@@ -203,7 +198,7 @@ public class SettingActivity extends AppCompatActivity {
         });
 
         findViewById(R.id.btn_reset).setOnClickListener(v -> {
-            spinner.setSelection(2);
+            spinner.setSelection(0);
             spinnerFormat.setSelection(0);
             spinnerDirFormat.setSelection(0);
             spinnerName.setSelection(0);
@@ -217,15 +212,15 @@ public class SettingActivity extends AppCompatActivity {
             editTile.setText("0");
             editThread.setText("");
             editExtraPath.setText("");
-            editMNNBackend.setText("3");
-            editDefaultCommand.setText("./realsr-ncnn -i input.png -o output.png -m models-Real-ESRGANv3-anime -s 2");
+            editMNNBackend.setText("-1");
+            editDefaultCommand.setText("./mnnsr-ncnn -i input.png -o output.png -m models-MNN/PLKSR-Rep-x4.mnn -s 4");
             editClassicalFilters.setText(getString(R.string.default_classical_filters));
             editMagickFilters.setText(getString(R.string.default_magick_filters));
             save();
         });
 
         findViewById(R.id.btn_reset_low).setOnClickListener(v -> {
-            spinner.setSelection(9);
+            spinner.setSelection(1);
             spinnerFormat.setSelection(0);
             spinnerDirFormat.setSelection(0);
             spinnerName.setSelection(0);
@@ -236,10 +231,10 @@ public class SettingActivity extends AppCompatActivity {
             toggleFinalCommand.setChecked(false);
             toggleCustomLabel.setChecked(false);
             editSavePath.setText("");
-            editTile.setText("32");
+            editTile.setText("64");
             editThread.setText("1:1:1");
             editExtraPath.setText("");
-            editMNNBackend.setText("3");
+            editMNNBackend.setText("-1");
             editDefaultCommand.setText("");
             editClassicalFilters.setText(getString(R.string.default_classical_filters));
             editMagickFilters.setText(getString(R.string.default_magick_filters));
@@ -316,13 +311,10 @@ public class SettingActivity extends AppCompatActivity {
 
         Set<String> hiddenPrograms = new HashSet<>();
         if (checkHideRealsr.isChecked()) hiddenPrograms.add(CommandListManager.PROGRAM_REALSR);
-        if (checkHideSrmd.isChecked()) hiddenPrograms.add(CommandListManager.PROGRAM_SRMD);
-        if (checkHideWaifu2x.isChecked()) hiddenPrograms.add(CommandListManager.PROGRAM_WAIFU2X);
         if (checkHideRealcugan.isChecked()) hiddenPrograms.add(CommandListManager.PROGRAM_REALCUGAN);
         if (checkHideMnnsr.isChecked()) hiddenPrograms.add(CommandListManager.PROGRAM_MNNSR);
         if (checkHideResize.isChecked()) hiddenPrograms.add(CommandListManager.PROGRAM_RESIZE);
         if (checkHideMagick.isChecked()) hiddenPrograms.add(CommandListManager.PROGRAM_MAGICK);
-        if (checkHideAnime4k.isChecked()) hiddenPrograms.add(CommandListManager.PROGRAM_ANIME4K);
         editor.putStringSet("hiddenPrograms", hiddenPrograms);
 
         editor.putInt("format", (int) spinnerFormat.getSelectedItemId());
@@ -332,7 +324,13 @@ public class SettingActivity extends AppCompatActivity {
         editor.putInt("name3", (int) spinnerName3.getSelectedItemId());
         editor.putInt("ORIENTATION", (int) spinnerOrientation.getSelectedItemId());
         editor.putInt("notify", (int) spinnerNotify.getSelectedItemId());
-        editor.putInt("mnnBackend", Integer.parseInt(editMNNBackend.getText().toString()));
+        String mnnStr = editMNNBackend.getText().toString().trim();
+        int parsedMnnBackend = DeviceInfo.MNN_BACKEND_AUTO_SMART;
+        try {
+            if (!mnnStr.isEmpty()) parsedMnnBackend = Integer.parseInt(mnnStr);
+        } catch (NumberFormatException ignored) {
+        }
+        editor.putInt("mnnBackend", parsedMnnBackend);
         editor.apply();
     }
 
